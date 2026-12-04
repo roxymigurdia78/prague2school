@@ -1,0 +1,114 @@
+"""Create an explicitly labelled offline demo street, without network access."""
+import argparse
+import math
+from pathlib import Path
+import random
+import sys
+
+import bpy
+from mathutils import Vector
+
+
+def material(name, color, emission=0):
+    mat = bpy.data.materials.new(name)
+    mat.diffuse_color = (*color, 1)
+    mat.use_nodes = True
+    shader = mat.node_tree.nodes.get('Principled BSDF')
+    shader.inputs['Base Color'].default_value = (*color, 1)
+    shader.inputs['Roughness'].default_value = .8
+    if emission:
+        shader.inputs['Emission Color'].default_value = (*color, 1)
+        shader.inputs['Emission Strength'].default_value = emission
+    return mat
+
+
+def box(name, position, size, mat):
+    bpy.ops.mesh.primitive_cube_add(size=1, location=position)
+    obj = bpy.context.object
+    obj.name = name
+    obj.dimensions = size
+    bpy.ops.object.transform_apply(location=False, rotation=False, scale=True)
+    obj.data.materials.append(mat)
+    return obj
+
+
+def create(output):
+    random.seed(42)
+    bpy.ops.object.select_all(action='SELECT')
+    bpy.ops.object.delete(use_global=False)
+    stone = material('Demo · limestone', (.35, .30, .24))
+    road = material('Demo · cobblestone', (.23, .25, .27))
+    # A procedural stone pattern uses a single mesh, keeping the demo light.
+    nodes = road.node_tree.nodes
+    texture = nodes.new('ShaderNodeTexBrick')
+    texture.inputs['Color1'].default_value = (.26, .28, .30, 1)
+    texture.inputs['Color2'].default_value = (.15, .17, .19, 1)
+    texture.inputs['Mortar'].default_value = (.07, .08, .09, 1)
+    texture.inputs['Scale'].default_value = 2.5
+    coordinates = nodes.new('ShaderNodeTexCoord')
+    road.node_tree.links.new(coordinates.outputs['Object'], texture.inputs['Vector'])
+    road.node_tree.links.new(texture.outputs['Color'], nodes.get('Principled BSDF').inputs['Base Color'])
+    facades = [material('Demo · plaster ' + str(i), c) for i, c in enumerate([
+        (.66, .44, .30), (.62, .60, .46), (.55, .35, .30), (.60, .52, .36), (.38, .47, .46)])]
+    roof = material('Demo · terracotta', (.24, .12, .08))
+    wood = material('Demo · oak', (.12, .08, .045))
+    glass = material('Demo · window', (.90, .57, .19), .7)
+    metal = material('Demo · iron', (.045, .05, .055))
+    box('Demo street', (0, 11, -.1), (22, 48, .2), road)
+    for side in (-1, 1):
+        box('Pavement', (side * 3.1, 11, .07), (1, 44, .14), stone)
+        for i in range(7):
+            y = i * 5.5 - 5
+            height = random.uniform(6, 9)
+            box('Demo house', (side * 6, y, height / 2), (5, 5.25, height), facades[(i + (side > 0)) % len(facades)])
+            box('Stone plinth', (side * 3.45, y, .45), (.18, 5.25, .8), stone)
+            for level in range(1, int(height / 2.5) + 1):
+                for offset in (-1.4, 1.3):
+                    z = level * 2.15
+                    box('Window frame', (side * 3.44, y + offset, z), (.16, .95, 1.45), wood)
+                    box('Window glass', (side * 3.34, y + offset, z), (.05, .73, 1.22), glass)
+                    box('Window cross', (side * 3.29, y + offset, z), (.06, .06, 1.28), wood)
+                    box('Window cross', (side * 3.29, y + offset, z), (.06, .8, .06), wood)
+            box('Door', (side * 3.39, y, 1), (.15, 1.15, 2), wood)
+            for slope in (-1, 1):
+                panel = box('Roof', (side * 6 + slope * 1.3, y, height + .7), (3.1, 5.55, .18), roof)
+                panel.rotation_euler.y = slope * math.radians(30)
+            box('Lamp bracket', (side * 3.05, y + 2, 2.9), (.7, .06, .06), metal)
+            box('Lantern', (side * 2.74, y + 2, 2.7), (.25, .25, .4), glass)
+            light = bpy.data.lights.new('Demo lantern', 'POINT')
+            light.energy = 25
+            light.color = (1, .65, .3)
+            obj = bpy.data.objects.new('Demo lantern', light)
+            bpy.context.collection.objects.link(obj)
+            obj.location = (side * 2.7, y + 2, 2.65)
+    bpy.ops.object.light_add(type='SUN', location=(0, 0, 10))
+    bpy.context.object.rotation_euler = (math.radians(55), math.radians(-20), math.radians(-30))
+    bpy.context.object.data.energy = 1.8
+    scene = bpy.context.scene
+    scene.world.use_nodes = True
+    scene.world.node_tree.nodes['Background'].inputs[0].default_value = (.29, .40, .57, 1)
+    scene.world.node_tree.nodes['Background'].inputs[1].default_value = .35
+    bpy.ops.object.camera_add(location=(0, -2, 1.65))
+    scene.camera = bpy.context.object
+    scene.camera.rotation_euler = Vector((0, 1, 0)).to_track_quat('-Z', 'Y').to_euler()
+    scene.render.engine = 'CYCLES'
+    scene.cycles.preview_samples = 8
+    scene.cycles.samples = 16
+    scene.render.resolution_x = 960
+    scene.render.resolution_y = 640
+    scene.view_settings.view_transform = 'AgX'
+    scene['streetlab_studio_demo'] = True
+    scene['studio_notice'] = 'Offline fixed demo. Not generated by Atlas. Not an evaluation stimulus.'
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from streetlab.blender_presentation import configure_lighting_delivery, configure_gpu
+    configure_gpu(scene)
+    configure_lighting_delivery(scene)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    bpy.ops.wm.save_as_mainfile(filepath=str(output))
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--output', type=Path, required=True)
+    args = parser.parse_args(sys.argv[sys.argv.index('--') + 1:])
+    create(args.output)

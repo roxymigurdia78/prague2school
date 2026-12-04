@@ -1,0 +1,31 @@
+{
+  "seed": 42,
+  "view_count": 12,
+  "capture_layout": "auto",
+  "prompt_layout_revision": "street-capture-v6",
+  "prompt_structure": "town-block",
+  "capture_revision": "corridor-overlap-v3",
+  "context_strategy": "depth-overlap-v1",
+  "roof_strategy": "captured-route-v2",
+  "texture_size": 8192,
+  "target_faces": null,
+  "scene_strategy": "translated-walk-v1",
+  "walk_rounds": 2,
+  "walk_strategy": "frontier-v2",
+  "roof_view_count": 4,
+  "walk_step_fraction": 0.18,
+  "compact_street": {
+    "walk_rounds": 3,
+    "views_per_walk": 12,
+    "roof_views": 8,
+    "skyline_views": true,
+    "prevent_sky_geometry": true,
+    "mask_sky_depth": true
+  },
+  "mesh_resolution": 1024,
+  "mesh_depth_source": "render",
+  "mesh_secondary_size": 512,
+  "mesh_anchor_strategy": "capture_cameras",
+  "mesh_source_detail_views": true,
+  "mesh_trim_quantile": 0
+}

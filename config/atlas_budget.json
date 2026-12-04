@@ -1,0 +1,23 @@
+{
+  "limit_credits": 10000,
+  "reserve_credits": 500,
+  "checked_on": "2026-11-29",
+  "basis": "User-supplied Atlas API rate card, 2026-11-29; standard 720p frame prices. Estimates, not account usage or a live balance. Refined/draft and Studio rates cross-checked with official docs.",
+  "sources": [
+    "https://docs.atlas.worldlabs.ai/posed-images-to-splats",
+    "https://docs.atlas.worldlabs.ai/billing"
+  ],
+  "allowances": {
+    "text_per_image": 40,
+    "pose_per_image": 2,
+    "generate_rgb_first": 40,
+    "generate_rgb_additional": 8,
+    "generate_rgbd_first": 50,
+    "generate_rgbd_additional": 10,
+    "refined_run": 5000,
+    "draft_run": 500,
+    "mesh_run": 500,
+    "text_rgbd_per_image": 50
+  },
+  "rate_card_revision": "atlas-720p-20261129"
+}

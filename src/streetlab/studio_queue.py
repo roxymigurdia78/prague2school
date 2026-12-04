@@ -1,0 +1,204 @@
+"""Single-PC world catalogue and serial queue for the native research UI."""
+from streetlab import production_studio as backend
+
+
+def model_choices(catalogue=None):
+    from streetlab.lighting_api_client import settings
+    configured = settings(backend.ROOT / '.env').get('LIGHTING_MODEL', '')
+    # Offline/Quest draft defaults are configuration only, never a hard-coded claim of registration.
+    if catalogue is None:
+        if configured == 'brightness_four':
+            raise ValueError('通常の光ループにはVLMを指定してください。数値モデルは比較用のlighting-feature-searchで実行できます。')
+        name = configured or 'a_all'
+        return {name: name}, name
+    choices = {row['id']: row['id'] for row in catalogue['models']}
+    selected = configured if configured in choices else catalogue.get('default_model')
+    if selected not in choices:
+        selected = next(iter(choices), '')
+    return choices, selected
+
+
+def fetch_model_choices():
+    from streetlab.lighting_api_client import LightingAPI, settings
+    config = settings(backend.ROOT / '.env')
+    if not config.get('LIGHTING_API_URL'):
+        raise ValueError('照明APIの接続先が未設定です。LIGHTING_API_URLを確認してください。')
+    catalogue = LightingAPI.catalogue(config)
+    choices, selected = model_choices(catalogue)
+    return {'choices': choices, 'selected': selected, 'catalogue': catalogue}
+
+
+class WorldQueue(backend.Studio):
+    def __init__(self, root=backend.SESSIONS):
+        super().__init__(root)
+        self.waiting = []
+        # Explicit review after restart: never silently replay paid requests.
+        for file in self.root.glob('*/worker.json'):
+            try:
+                item = backend.read(file)
+                if item.get('status') == 'queued':
+                    item.update(status='interrupted', error='アプリが終了したため待機を中断しました。内容を確認して再開してください。')
+                    backend.save(file, item)
+            except (ValueError, OSError):
+                continue
+
+    def state(self, identifier):
+        with self.lock:
+            state = super().state(identifier)
+            if state['status'] == 'queued':
+                state['queue_position'] = next((i + 1 for i, job in enumerate(self.waiting) if job[0] == identifier), None)
+            return state
+
+    def catalogue(self):
+        with self.lock:
+            worlds = []
+            for path in self.root.glob('*/session.json'):
+                try:
+                    worlds.append(self.state(path.parent.name))
+                except (OSError, ValueError, KeyError):
+                    continue
+            return sorted(worlds, key=lambda row: row.get('created_at', ''), reverse=True)
+
+    def input(self, identifier, text, prompt_conditions=None):
+        if not isinstance(text, str) or not text.strip() or len(text) > 12000:
+            raise ValueError('世界の内容を1〜12000文字で入力してください。')
+        with self.lock:
+            state = self.state(identifier)
+            if state['status'] in backend.BUSY | {'queued','ready'} or identifier in self.chat_busy:
+                raise ValueError('現在の処理が終わるまでお待ちください。')
+            session = self.session(identifier)
+            if session['settings'].get('prompt_mode')=='atlas_ready':
+                from streetlab.atlas_prompt_input import conditions,prompt_text
+                text=prompt_text(text)
+                if prompt_conditions is not None:session['settings']['prompt_conditions']=conditions(prompt_conditions)
+            if session['settings'].get('input_method')=='prompt':
+                session['messages']=[{'role':'user','content':text.strip()}]
+            else:
+                session['messages'].append({'role': 'user', 'content': text.strip()})
+            if len(__import__('json').dumps(session['messages']).encode()) > 900000:
+                raise ValueError('入力が長すぎます。')
+            backend.save(self.directory(identifier) / 'session.json', session)
+            if session['settings'].get('input_method')=='prompt':
+                (self.directory(identifier)/'prompt.txt').write_text(text.strip()+'\n',encoding='utf-8')
+            backend.save(self.directory(identifier) / 'worker.json', {'status': 'chat'})
+            return self.state(identifier)
+
+    def voice_fragments(self, identifier, run_id, fragments):
+        """Keep Live timestamps/deltas intact and feed text to the existing prepare worker."""
+        import json
+        import re
+        from streetlab.desktop_voice import transcript_messages
+
+        if not isinstance(run_id, str) or not re.fullmatch(r'[0-9a-f-]{36}', run_id):
+            raise ValueError('音声会話の記録IDが不正です。')
+        clean = []
+        for row in fragments:
+            if (row.get('role') not in {'user', 'assistant'} or
+                    not isinstance(row.get('event_id'), str) or not 1 <= len(row['event_id']) <= 512 or
+                    not isinstance(row.get('delta'), str) or len(row['delta']) > 12000 or
+                    type(row.get('start_ms')) is not int or type(row.get('end_ms')) is not int or
+                    not 0 <= row['start_ms'] <= row['end_ms']):
+                raise ValueError('音声会話の文字記録を確認してください。')
+            clean.append({k: row[k] for k in ('role', 'event_id', 'delta', 'start_ms', 'end_ms')})
+        with self.lock:
+            state = self.state(identifier)
+            if (state['settings'].get('input_method') != 'voice' or
+                    state['status'] in backend.BUSY | {'queued', 'ready'} or identifier in self.chat_busy):
+                raise ValueError('音声会話の保存先を確認してください。')
+            session = self.session(identifier)
+            runs = session.setdefault('voice_transcripts', [])
+            if not runs or runs[-1]['id'] != run_id:
+                if any(run['id'] == run_id for run in runs):
+                    raise ValueError('終了した音声会話へ追記できません。')
+                runs.append({'id': run_id, 'base_count': len(session['messages']), 'segments': []})
+            run = runs[-1]
+            seen = {row['event_id'] for row in run['segments']}
+            for row in clean:
+                if row['event_id'] not in seen:
+                    run['segments'].append(row)
+                    seen.add(row['event_id'])
+            session['messages'] = session['messages'][:run['base_count']] + transcript_messages(run['segments'])
+            if len(json.dumps(session, ensure_ascii=False).encode()) > 900000:
+                raise ValueError('会話が長すぎます。新しい制作を始めてください。')
+            backend.save(self.directory(identifier) / 'session.json', session)
+            return self.state(identifier)
+
+    def enqueue(self, identifier, action, data=None):
+        data = data or {}
+        if action not in {'prepare', 'generate'}:
+            raise ValueError('不明な操作です。')
+        with self.lock:
+            state = self.state(identifier)
+            recovery=None
+            if data.get('recovery_mode') is not None:
+                from streetlab.studio_recovery import describe
+                recovery=describe(self.directory(identifier),state)
+                if (action!='generate' or data['recovery_mode'] not in {'resume','restart'} or recovery is None
+                        or state['status'] not in {'prepared','error','interrupted','cancelled','ready'}):
+                    raise ValueError('再開できる保存済み世界がありません。世界の再生成は行いません。')
+            if state['status'] in backend.BUSY | {'queued'} or (state['status']=='ready' and not recovery) or identifier in self.chat_busy:
+                raise ValueError('この世界はすでに処理中、待機中、または完成しています。')
+            if action == 'prepare' and not any(m['role'] == 'user' for m in state['messages']):
+                raise ValueError('世界の内容を入力してください。')
+            if action == 'generate':
+                if state['status'] != 'prepared' and not recovery:
+                    raise ValueError('先に内容を確認してください。')
+                if state['settings']['mode'] == 'live' and not state['settings'].get('existing_source') and not recovery:
+                    if data.get('confirm_paid') is not True:
+                        raise ValueError('Atlasのクレジット使用を確認してください。')
+                    from streetlab.world_api import load_api_key
+                    if not (self.keys.get(identifier) or load_api_key()):
+                        raise ValueError('APIキーを入力してください。')
+            saved = {key: value for key, value in state.items()
+                     if key in {'conditions', 'request', 'conversation_dir','build_dir','phase','error_stage'}}
+            if recovery:
+                saved.update(recovery_mode=data['recovery_mode'],build_dir=recovery['build_dir'])
+            saved.update(status='queued', queued_action=action, queued_at=backend.now(), mode=state['settings']['mode'])
+            backend.save(self.directory(identifier) / 'worker.json', saved)
+            dispatch_data={'confirm_paid': data.get('confirm_paid') is True}
+            if recovery:dispatch_data['recovery_mode']=data['recovery_mode']
+            self.waiting.append((identifier, action, dispatch_data))
+            return self.state(identifier)
+
+    def dispatch(self):
+        with self.lock:
+            if self.has_running_jobs():
+                return
+            if not self.waiting:
+                return
+            identifier, action, data = self.waiting.pop(0)
+            path = self.directory(identifier) / 'worker.json'
+            item = backend.read(path)
+            if item.get('status') != 'queued':
+                return
+            item['status'] = 'prepared' if action == 'generate' else 'chat'
+            backend.save(path, item)
+            try:
+                super().start(identifier, action, data)
+            except Exception as error:
+                # Keep generated files and brief for a user-reviewed retry.
+                item.update(status='interrupted', error=str(error) if isinstance(error, ValueError) else '処理を開始できませんでした。設定を確認してください。')
+                backend.save(path, item)
+
+    def cancel(self, identifier):
+        with self.lock:
+            self.waiting[:] = [job for job in self.waiting if job[0] != identifier]
+            state = self.state(identifier)
+            if state['status'] == 'queued':
+                path = self.directory(identifier) / 'worker.json'
+                item = backend.read(path)
+                item.update(status='cancelled', error='待機を取り消しました。')
+                backend.save(path, item)
+            return super().cancel(identifier)
+
+    def reopen(self, identifier):
+        with self.lock:
+            state = self.state(identifier)
+            resumable_ready=state['status']=='ready' and (
+                (state.get('lighting_progress_counts') or {}).get('initial_only') or state.get('sky_audit_missing'))
+            if (state['status'] in {'interrupted', 'cancelled', 'error'} or resumable_ready) and state.get('request'):
+                item = backend.read(self.directory(identifier) / 'worker.json')
+                item.update(status='prepared', error='')
+                backend.save(self.directory(identifier) / 'worker.json', item)
+                state = self.state(identifier)
+            return state

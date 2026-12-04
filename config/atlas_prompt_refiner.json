@@ -1,0 +1,6 @@
+{
+  "provider": "auto",
+  "hpc_model": null,
+  "openai_model": null,
+  "automatic_mac_input": true
+}

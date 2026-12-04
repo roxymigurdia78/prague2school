@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "prague"
+version = "0.1.0"
+description = "Atlas street-world and Blender lighting research tools"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["numpy", "Pillow", "scipy", "openai", "tzdata", "opencv-python-headless", "websockets>=15,<16", "sounddevice>=0.5,<1"]
+
+[project.optional-dependencies]
+voice = ["faster-whisper>=1.1,<2"]
+atmosphere = ["cdsapi>=0.7.7,<0.8", "ecmwf-datastores-client>=0.6,<0.7", "netCDF4>=1.7,<2"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+streetlab = ["studio/*.html", "studio/*.css", "studio/*.js", "studio/*.svg"]

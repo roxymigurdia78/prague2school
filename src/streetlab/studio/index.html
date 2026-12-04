@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>PRAGUE — World Studio</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="/" id="home"><span class="brand-mark">P<span>·</span></span><span>PRAGUE <small>WORLD STUDIO</small></span></a>
+    <div class="top-right"><span class="connection"><i></i> WINDOWS / QUEST LINK</span><button class="text-button" id="help-open">接続ガイド <span>↗</span></button></div>
+  </header>
+  <main>
+    <section id="welcome" class="screen welcome">
+      <div class="hero-copy"><div class="eyebrow"><span class="tiny-line"></span> FROM CONVERSATION TO PRESENCE</div>
+        <h1>話した世界へ、<br><em>入っていく。</em></h1>
+        <p class="hero-description">思い浮かべた街、好きな季節、訪れたい時間。<br>あなたとの会話から、ひとつの世界をつくります。</p>
+        <button class="primary hero-start" id="start">スタート <span>→</span></button>
+        <button class="text-button resume" id="resume" hidden>前回の制作をつづける ↗</button>
+        <div class="hero-notes"><span>01　会話する</span><span>02　世界をつくる</span><span>03　Questで体験</span></div>
+      </div>
+      <div class="hero-scene"><img src="/scene.svg" alt="ヨーロッパの路地をイメージしたイラスト"><div class="scene-tag"><i></i> A WORLD WAITING FOR YOU</div><span class="scene-caption">CONCEPT ILLUSTRATION / NOT A GENERATED WORLD</span></div>
+      <div class="welcome-bottom"><span>あなたの言葉が、旅のはじまり。</span><span>LOCAL PRODUCTION APP <b>01</b></span></div>
+    </section>
+
+    <section id="setup" class="screen page" hidden>
+      <div class="page-heading"><button class="back text-button" id="setup-back">← 戻る</button><div class="eyebrow">01 / GET READY</div><h2>旅の準備をしましょう。</h2><p>参加者の情報と、世界をつくるための設定を入力してください。</p></div>
+      <form id="settings-form" class="setup-grid">
+        <div class="panel setup-main"><div class="panel-title"><span>参加者情報</span><small>PARTICIPANT</small></div>
+          <label>名前 <input id="participant-name" name="name" required maxlength="100" placeholder="例：山田 太郎" autocomplete="off"></label>
+          <label>学籍番号 <input id="student-id" name="student_id" required maxlength="80" placeholder="例：12345678" autocomplete="off"></label>
+          <p class="field-note">入力した情報は、このPCの制作記録に保存されます。AIやAtlasには送信しません。</p>
+          <div class="panel-title second"><span>制作設定</span><small>WORLD SETTINGS</small></div>
+          <label>照明ループの時間 <span class="number-field"><input id="minutes" type="number" min="0.1" max="1440" step="any" value="30" required><span>分</span></span></label>
+          <div class="presets"><button type="button" data-minutes="15">15分</button><button type="button" data-minutes="30" class="selected">30分</button><button type="button" data-minutes="60">60分</button><button type="button" data-minutes="120">120分</button></div>
+          <p class="field-note">光を調整する時間です。世界生成・準備・最後の比較と保存には、別途時間がかかります。</p>
+        </div>
+        <div class="setup-side"><div class="panel"><div class="panel-title"><span>実行モード</span><small>MODE</small></div>
+          <label class="mode-card"><input type="radio" name="mode" value="demo" checked><span><strong>まずは体験する <b>API不要</b></strong><small>会話・進行画面・Quest起動を確認。<br>固定のデモの街を使い、待ち時間を短縮します。</small></span></label>
+          <label class="mode-card"><input type="radio" name="mode" value="live"><span><strong>本番の世界をつくる</strong><small>会話を整理して、既存の生成・照明ループを実行します。</small></span></label>
+          <div id="live-settings" hidden><label>Atlas APIキー <input id="api-key" type="password" maxlength="1000" placeholder="キーを入力（既存設定も利用可）" autocomplete="off" spellcheck="false"></label><p class="field-note">入力したキーはメモリで保持し、設定ファイルや会話には保存しません。</p>
+            <label>会話の方法 <select id="chat-mode"><option value="hpc">AIと会話（既存のHPC接続）</option><option value="guided">案内に沿って入力</option></select></label><p class="field-note">本番では、どちらを選んでも最終的な条件抽出にHPCを使います。</p></div>
+        </div>
+        <div class="quest-note"><span class="quest-icon">◉ ◉</span><div><strong>Meta QuestをPCにつないで体験</strong><p>生成中は装着しなくて大丈夫です。完成したらQuest Linkで世界を開きます。</p><div id="environment" class="environment">環境を確認しています…</div></div></div>
+        <button class="primary full" type="submit">会話をはじめる <span>→</span></button></div>
+      </form>
+    </section>
+
+    <section id="conversation" class="screen page" hidden>
+      <div class="workspace-heading"><div><div class="eyebrow">02 / IMAGINE YOUR WORLD</div><h2>どんな世界に、行きましょう。</h2></div><span class="badge mode-badge"></span></div>
+      <div class="conversation-grid"><div class="panel chat-panel"><div class="chat-top"><span><i class="status-dot"></i> WORLD GUIDE</span><span id="chat-kind"></span></div><div id="messages" class="messages" aria-live="polite"></div>
+        <div class="chat-bottom"><div id="suggestions" class="suggestions"></div><form id="chat-form"><label class="sr-only" for="chat-input">メッセージ</label><textarea id="chat-input" rows="2" maxlength="12000" placeholder="行きたい世界を、自由に話してください。" required></textarea><button class="send" type="submit" id="send" aria-label="送信する">↑</button></form><span class="field-note">Enterで送信 / Shift + Enterで改行</span></div>
+      </div>
+      <aside class="world-aside"><div class="panel"><div class="panel-title"><span>今回の旅</span><small>YOUR JOURNEY</small></div><dl id="session-details"></dl><div class="aside-divider"></div><p class="aside-title">会話で決めること</p><ul class="checklist"><li>世界の様子（地名は任意）</li><li>季節</li><li>時間帯</li></ul><p class="field-note">内容は何度でも伝え直せます。本番では会話全体から、最後の希望を整理します。</p><button class="primary full" id="prepare">条件を確認する <span>→</span></button></div><button class="text-button" id="download-chat">会話JSONを保存 ↓</button></aside></div>
+    </section>
+
+    <section id="review" class="screen page" hidden>
+      <div class="page-heading"><div class="eyebrow">03 / READY TO CREATE</div><h2>この世界を、つくりましょう。</h2><p>内容を確認したら、世界の準備をはじめます。</p></div>
+      <div class="review-grid"><div class="panel"><div class="panel-title"><span>あなたの世界</span><small>WORLD BRIEF</small></div><p id="world-description" class="world-description"></p><dl id="conditions" class="condition-list"></dl><div class="notice" id="demo-notice" hidden>体験モードでは、会話と異なる固定のデモの街を表示します。季節や時間帯も反映しません。Atlas・HPCは呼びません。</div><details><summary>Atlasに渡すJSONを確認</summary><p class="field-note" id="json-note"></p><pre id="request-preview"></pre></details></div>
+        <div class="review-side"><div class="panel"><span class="eyebrow">LIGHTING LOOP</span><div class="large-minutes"><span id="review-minutes">30</span><small>分</small></div><p class="field-note" id="timing-note"></p><div id="paid-confirmation" hidden><p class="field-note">生成にはAtlasのクレジットを使用します。</p><label>APIキーの再入力（必要な場合）<input id="retry-key" type="password" autocomplete="off" placeholder="初回入力済みなら空欄でOK"></label></div><button class="primary full" id="generate">世界を準備する <span>→</span></button><button class="text-button full" id="edit-conversation">← 会話に戻って変更</button></div></div></div>
+    </section>
+
+    <section id="progress" class="screen page progress-page" hidden>
+      <div class="progress-visual"><img src="/scene.svg" alt="街並みのイメージ"><div class="orbit"><span></span></div><span class="badge mode-badge"></span></div>
+      <div class="progress-copy"><div class="eyebrow">CREATING YOUR WORLD</div><h2 id="progress-title">世界を準備しています。</h2><p id="phase-label" aria-live="polite"></p><div class="estimate"><span>残り推定時間</span><strong id="eta">計算中…</strong></div><p id="eta-note" class="field-note"></p><div class="progress-track"><div id="progress-bar"></div></div><ol id="phase-list" class="phase-list"></ol><div class="progress-footer"><span id="elapsed"></span><button class="text-button" id="cancel">処理を停止</button></div><p class="field-note">この画面を閉じても、起動中の制作アプリ内で処理は続きます。</p></div>
+    </section>
+
+    <section id="ready" class="screen page ready-page" hidden>
+      <div class="ready-visual"><img src="/scene.svg" alt="世界の完成を示すイラスト"><span class="badge mode-badge"></span><div class="ready-stamp">WORLD<br>READY <span>↗</span></div></div>
+      <div class="ready-copy"><div class="eyebrow">04 / STEP INSIDE</div><h2>さあ、世界の中へ。</h2><p id="ready-description">世界の保存が完了しました。<br>Questを装着して、あなただけの街へ。</p><ol class="quest-steps"><li>QuestをUSBでつなぎ、Quest Linkを開始</li><li>PCのMeta Quest LinkをOpenXRランタイムに設定</li><li>下のボタンでVRセッションを開始</li></ol><button class="primary full" id="enter-vr"><span class="headset">◉ ◉</span> Questで世界に入る <span>↗</span></button><button class="secondary full" id="enter-desktop">PCで下見する</button><div id="viewer-status" class="viewer-status" role="status"></div><p class="field-note">Questへの送信にはBlenderが起動します。VR開始の成否は、接続後にこの画面へ表示します。</p><button class="text-button" id="new-session">新しい世界をつくる →</button></div>
+    </section>
+  </main>
+  <div id="toast" class="toast" role="alert" hidden></div>
+  <dialog id="help"><div class="dialog-heading"><h2>Questで体験する準備</h2><button class="text-button" id="help-close" aria-label="閉じる">✕</button></div><ol class="help-list"><li><strong>WindowsでMeta Quest Linkを起動</strong><p>QuestをUSBでPCにつなぎ、ヘッドセット内でQuest Linkに入ってください。</p></li><li><strong>OpenXRの設定</strong><p>Meta Quest Linkの設定 → 一般で、Meta Quest LinkをアクティブなOpenXRランタイムに設定してください。</p></li><li><strong>完成したら「Questで世界に入る」</strong><p>Blenderが保存済みの世界を開き、VR Scene Inspectionを有効にしてVR起動を試みます。初回は、体験モードで接続を確認できます。</p></li></ol><p class="field-note">このアプリはWindows PCで動きます。Quest単体にインストールするアプリではありません。体験モードの街は動作確認専用で、研究の評価刺激には使わないでください。</p><button class="primary full" id="help-done">わかりました</button></dialog>
+</body>
+</html>
