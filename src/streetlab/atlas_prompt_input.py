@@ -164,7 +164,9 @@ def prepare(directory,session,*,root=ROOT):
     root=Path(root);settings=session['settings'];supplied=conditions(settings['prompt_conditions'])
     original=prompt_text(session['messages'][-1]['content'],root)
     from streetlab.atlas_prompt_refiner import automatic
-    detailed,refinement=automatic(original,root=root)
+    detailed,refinement=original,{'applied':False}
+    if settings.get('mode')!='demo':
+        detailed,refinement=automatic(original,root=root)
     from streetlab.atlas_inputs import SUPPLEMENTARY_DETAIL_PREFIX,remove_layout,town_prompt
     config=world.atlas_world.settings()
     suffix=(root/'config/marble_lighting.txt').read_text(encoding='utf-8-sig').strip()
@@ -175,7 +177,7 @@ def prepare(directory,session,*,root=ROOT):
         scene=remove_layout(scene).partition(SUPPLEMENTARY_DETAIL_PREFIX)[0]
         automatic=infer_reference(scene,root)
     place=supplied['reference_place'] or automatic.get('city',default['name'])
-    text=town_prompt(detailed,config,suffix)
+    text=town_prompt(detailed,config,suffix,fallback_detail=bool(refinement.get('fallback')))
     if len(text)>12000:raise ValueError('街の構造を追加した英文が12000文字を超えます。元の説明を短くしてください。')
     model=read(root/'config/build_world.json')['model']
     request=world.atlas_world.request(text,model)

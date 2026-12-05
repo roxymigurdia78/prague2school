@@ -32,6 +32,7 @@ def prepare_build(directory,source_file,*,marble_model=None,capture=None,allow_d
     chosen=conversation.read_json(directory/'time_selection.json')
     when=datetime.fromisoformat(chosen['local_datetime'])
     config=build_world.read(ROOT/'config/build_world.json')
+    config.setdefault('inventory', {})['enabled'] = False
     selected_model=marble_model or config['model']
     world_dir=directory/'world'
     original=world_dir/'generate_request.json'
@@ -127,7 +128,7 @@ def main(argv=None):
                 job=build_world.read(folder/'build.json')
                 build_world.capture_mode(job['config'],requested_capture)
                 if args.with_lighting_search:
-                    job['config'].setdefault('inventory', {})['enabled'] = True
+                    job['config'].setdefault('inventory', {})['enabled'] = False
                 build_world.save(folder/'build.json',job)
             print('一括実行の保存先:',folder,flush=True)
             with build_world.pinned_world_key():
@@ -137,7 +138,7 @@ def main(argv=None):
                 capture([folder])
             if args.with_lighting_search:
                 from streetlab.lighting_search import run_search
-                run_search(folder, env_file=args.env_file,minutes=args.lighting_minutes)
+                run_search(folder, env_file=args.env_file,minutes=args.lighting_minutes,placement='off')
     return 0
 
 

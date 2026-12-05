@@ -159,6 +159,25 @@ CANAL_INITIAL_VIEW = """Initial photograph: a level perspective from pedestrian 
 the deck of one bank's walkway, looking along the walkway with the deck visible in the
 foreground, building entrances on one side and the canal on the other."""
 
+BRIDGE_CAPTURE_GUIDANCE = """Bridge capture: show where the near platform's walking surface meets
+the bridge deck, how the deck crosses the open gap, and where the far landing joins the next
+platform's walking surface. Preserve the separate platforms, existing railings and open space
+around the bridge. Keep the same landings, support connections and rooflines across viewpoints.
+
+Initial photograph: a level view from the near platform looking along the bridge, with the
+near landing in the foreground and the far landing visible beyond the deck."""
+
+GENERAL_SCENE_GUIDANCE = """Spatial detail: keep the arrangement, scale, materials and boundaries
+described above. Show distinct near, middle and far surfaces where the setting allows.
+Give existing edges, seams and junctions physical depth. Preserve the position of each object
+and leave the described gaps open as the viewpoint moves. Focus detail on the described area."""
+
+SCENE_DEPTH_GUIDANCE = """Spatial detail: build one continuous place with clearly separated foreground,
+middle distance and background. Nearby corners partly hide the surfaces farther along the route.
+Recesses, projecting edges and joins have physical depth. Keep the same outlines, gaps and
+surface details on the same objects as the viewpoint changes. Give the visible foreground
+materials crisp, readable edges and repeat material patterns on the correct surfaces."""
+
 PRAGUE_MATERIAL_GUIDANCE = """Prague material reference for details left unspecified: muted cream,
 dusty rose, pale ochre and faded sage lime-plaster facades, with unglazed red clay roof tiles,
 weathered sandstone at entrances and matte gray stone paving. Use the materials and colors
@@ -176,9 +195,26 @@ def is_prague_street(description):
 
 
 def is_canal_walk(description):
-    return bool(re.search(r'\bcanals?\b|運河|水路', description, re.I)
-                and re.search(r'\b(?:boardwalks?|walkways?|towpaths?)\b|遊歩道|木道|板張りの小道', description, re.I)
+    return bool(re.search(r'\b(?:canals?|canalside)\b|運河|水路', description, re.I)
+                and re.search(r'\b(?:boardwalks?|walkways?|towpaths?|footpaths?|(?:pedestrian|wooden|plank) paths?)\b'
+                              r'|遊歩道|木道|板張りの小道', description, re.I)
                 and not re.search(r'\b(?:interiors?|indoors)\b|室内|屋内', description, re.I))
+
+
+def street_scene_kind(description):
+    """Classify the physical scene for both prompt finishing and capture."""
+    if is_canal_walk(description):
+        return 'canal'
+    if is_prague_street(description):
+        return 'prague'
+    if (re.search(r'\b(?:suspended|floating) platforms?\b', description, re.I)
+            and re.search(r'\b(?:foot)?bridges?\b', description, re.I)
+            and re.search(r'\b(?:passages?|walkways?|pedestrian|paving|landings?)\b', description, re.I)
+            and not re.search(r'\b(?:interiors?|indoors|miniatures?)\b', description, re.I)):
+        return 'bridge'
+    if STREET.search(description):
+        return 'street'
+    return None
 
 
 def remove_layout(description):
@@ -189,7 +225,8 @@ def remove_layout(description):
         pattern=re.escape(prefix)+r'[^\n]+'+tail_pattern
         description=re.sub(pattern,'',description)
     for layout in (TOWN_LAYOUT_V3,TOWN_LAYOUT_V2,STREET_LAYOUT,STREET_CAPTURE_GUIDANCE,
-                   OPEN_SKY_GUIDANCE,CANAL_CAPTURE_GUIDANCE,CANAL_INITIAL_VIEW,PRAGUE_MATERIAL_GUIDANCE):
+                   OPEN_SKY_GUIDANCE,CANAL_CAPTURE_GUIDANCE,CANAL_INITIAL_VIEW,SCENE_DEPTH_GUIDANCE,
+                   PRAGUE_MATERIAL_GUIDANCE,BRIDGE_CAPTURE_GUIDANCE,GENERAL_SCENE_GUIDANCE):
         description=description.replace(layout,'')
     return description.strip()
 
@@ -220,7 +257,7 @@ def prague_widths(text):
 SUPPLEMENTARY_DETAIL_PREFIX = '\n\nAdditional physical details: '
 
 
-def town_prompt(text, config, suffix='', *, force=False):
+def town_prompt(text, config, suffix='', *, force=False, fallback_detail=False):
     """Make structural additions visible in the reviewed prompt before generation."""
     if config.get('prompt_structure','verbatim')!='town-block':return text
     text=text.replace('\r\n','\n');suffix=suffix.strip().replace('\r\n','\n')
@@ -228,13 +265,21 @@ def town_prompt(text, config, suffix='', *, force=False):
     description=text.rstrip()[:-len(suffix)].rstrip() if has_suffix else text.strip()
     description=remove_layout(description)
     original=description.partition(SUPPLEMENTARY_DETAIL_PREFIX)[0]
-    if config.get('prompt_layout_revision') == 'street-capture-v6' and is_canal_walk(original):
-        if config.get('capture_layout') == 'surround':
+    kind = street_scene_kind(original)
+    if kind == 'canal':
+        if config.get('prompt_layout_revision') != 'street-capture-v6' or config.get('capture_layout') == 'surround':
             return text
-        result = '\n\n'.join((description, CANAL_CAPTURE_GUIDANCE, CANAL_INITIAL_VIEW))
+        result = '\n\n'.join((description, CANAL_CAPTURE_GUIDANCE, SCENE_DEPTH_GUIDANCE, CANAL_INITIAL_VIEW))
         return result+'\n\n'+suffix if has_suffix else result
-    prague=is_prague_street(original)
-    if not force and not STREET.search(original) and not prague:return text
+    if kind == 'bridge':
+        result = '\n\n'.join((description, BRIDGE_CAPTURE_GUIDANCE))
+        return result+'\n\n'+suffix if has_suffix else result
+    prague = kind == 'prague'
+    if not force and kind is None:
+        if not fallback_detail:
+            return text
+        result = '\n\n'.join((description, GENERAL_SCENE_GUIDANCE))
+        return result+'\n\n'+suffix if has_suffix else result
     # Respect an explicit width in the user's description rather than silently
     # replacing it with the narrow-lane default.
     if config.get('prompt_layout_revision')=='street-capture-v6':
@@ -243,7 +288,7 @@ def town_prompt(text, config, suffix='', *, force=False):
         blocks=[description]
         if prague:
             blocks.append(PRAGUE_MATERIAL_GUIDANCE)
-        blocks.extend([OPEN_SKY_GUIDANCE,STREET_CAPTURE_GUIDANCE])
+        blocks.extend([OPEN_SKY_GUIDANCE,SCENE_DEPTH_GUIDANCE,STREET_CAPTURE_GUIDANCE])
         result='\n\n'.join(blocks)
         return result+'\n\n'+suffix if has_suffix else result
     description=re.sub(r'Continuous buildings surround the viewer,?\s*','',description,flags=re.I)
@@ -264,9 +309,10 @@ def scene_prompt(prompt, layout='auto'):
     # The research lighting suffix mentions "standing in the street" even for
     # indoor worlds. Detect the user's physical scene, not that fixed suffix.
     description = prompt.split('Photorealistic eye-level view, immersive, as if standing in the street.')[0]
-    if layout != 'surround' and is_canal_walk(description.partition(SUPPLEMENTARY_DETAIL_PREFIX)[0]):
+    kind = street_scene_kind(description.partition(SUPPLEMENTARY_DETAIL_PREFIX)[0])
+    if layout != 'surround' and kind in {'canal', 'bridge'}:
         return prompt, 'street'
-    street = layout == 'street' or layout == 'auto' and bool(STREET.search(description) or is_prague_street(description))
+    street = layout == 'street' or layout == 'auto' and kind is not None
     if street and 'Street geometry:' not in prompt:
         # Older generic wording encouraged an enclosing courtyard.
         prompt = re.sub(r'Continuous buildings surround the viewer,?\s*', '', prompt, flags=re.I)

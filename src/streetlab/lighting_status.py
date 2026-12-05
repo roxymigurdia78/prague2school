@@ -53,15 +53,20 @@ def owned_runs(build):
     return sorted(result,key=lambda row:row[2],reverse=True)
 
 
-def resume_source(build, model=None):
+def resume_source(build, model=None, *, placement='auto'):
     """Same build/model/input only. run_search still verifies full judge identity."""
-    from streetlab.lighting_search import capture_context
+    from hashlib import sha256
+    from streetlab import lighting_search
     runs=[row for row in owned_runs(build) if model is None or row[1].get('model')==model]
     if not runs:return None
-    signature=capture_context(Path(build))[5]
+    signature=lighting_search.capture_context(Path(build), placement=placement)[5]
+    implementation=sha256(Path(lighting_search.__file__).read_bytes()).hexdigest()
     for folder,_,_ in runs:
         state=read(folder/'state.json')
-        if state.get('identity',{}).get('input')==signature:
+        identity=state.get('identity',{})
+        guidance=identity.get('feature_guidance') or {}
+        if (identity.get('input') == signature and isinstance(guidance, dict)
+                and guidance.get('search_implementation', implementation) == implementation):
             return folder
     return None
 

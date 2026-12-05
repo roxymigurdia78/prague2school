@@ -649,11 +649,10 @@ def main(argv=None):
         parser.error('--lighting-minutes は --with-lighting-search と一緒に、0より大きい分数を指定してください。')
     if args.refine_sky and not args.resume:parser.error('--refine-skyには--resumeを指定してください。')
     config = read(ROOT / 'config/build_world.json')
+    config.setdefault('inventory', {})['enabled'] = False
     requested_capture=False if args.initialize_only else True if args.with_capture or args.with_lighting_search else None
     if requested_capture is not None:
         capture_mode(config,requested_capture)
-    if args.with_lighting_search:
-        config.setdefault('inventory', {})['enabled'] = True
     for key in ('place', 'country', 'date', 'time', 'fold', 'model'):
         if getattr(args, key) is not None:
             config[key] = getattr(args, key)
@@ -711,7 +710,7 @@ def main(argv=None):
             if requested_capture is not None:
                 capture_mode(saved,requested_capture)
                 if args.with_lighting_search:
-                    saved.setdefault('inventory', {})['enabled'] = True
+                    saved.setdefault('inventory', {})['enabled'] = False
                 save(folder/'build.json',saved_job)
             print('保存済みのプロンプト・地点・日時で再開します。', flush=True)
         print('一括実行の保存先:', folder, flush=True)
@@ -723,7 +722,7 @@ def main(argv=None):
             capture([folder])
         if args.with_lighting_search:
             from streetlab.lighting_search import run_search
-            run_search(completed,minutes=args.lighting_minutes)
+            run_search(completed,minutes=args.lighting_minutes,placement='off')
         return completed
 
 

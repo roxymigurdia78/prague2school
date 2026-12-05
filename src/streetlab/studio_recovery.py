@@ -32,16 +32,16 @@ def describe(directory,state):
         if state.get('sky_audit_missing'):
             stage='空の未完了の確認';reuse='保存済みの世界と清掃済み形状'
         elif phase in {'roads','road_recognition_and_camera_planning'}:
-            stage='道の準備';reuse='清掃済みの形状と、保存済みの窓・街灯の配置情報'
+            stage='道の準備';reuse='清掃済みの形状と、保存済みの道路情報'
         elif phase in {'initializing','initializing_and_rendering','initialization'}:
-            stage='光と空の初期設定';reuse='清掃・窓や街灯の検出・道路の準備結果'
+            stage='光と空の初期設定';reuse='空の清掃と道路の準備結果'
         elif phase in {'lighting','lighting_prepare','finalizing','evaluation_export','complete'}:
             stage='照明ループ・結果の保存';reuse='準備済みの世界と、同じ条件で保存された照明ループの記録'
         else:
             stage='保存済みの工程';reuse='完了している処理と画像'
         return {'build_dir':str(build),'source':str(source.resolve()),'resume_stage':stage,
                 'resume_text':stage+'から再開します。'+reuse+'のうち、有効な保存結果を再利用します。',
-                'restart_text':'生成済みの世界から、空の処理・窓や道の検出・照明ループを最初から実行します。前の結果も残します。',
+                'restart_text':'生成済みの世界から、空の処理・道の検出・照明ループを最初から実行します。前の結果も残します。',
                 'world_generation_requested':False}
     except (OSError,ValueError,KeyError,TypeError):return None
 

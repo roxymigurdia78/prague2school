@@ -739,7 +739,7 @@ def run_studio_build(folder, session, progress):
         job['config']['sky_minutes'] = session['settings'].get('sky_minutes', 20)
         job['config']['preparation_minutes'] = session['settings'].get('preparation_minutes', session['settings'].get('sky_minutes', 20))
         build_world.capture_mode(job['config'], True)
-        job['config'].setdefault('inventory', {})['enabled'] = True
+        job['config'].setdefault('inventory', {})['enabled'] = False
         build_world.save(folder / 'build.json', job)
         done = threading.Event()
         mapping = BUILD_PHASES
@@ -766,7 +766,7 @@ def run_studio_build(folder, session, progress):
         loop_timer = None
         loop_seconds = None
         from streetlab.lighting_status import resume_source,active_run,annotate
-        resume=resume_source(folder,session['settings'].get('lighting_model'))
+        resume=resume_source(folder,session['settings'].get('lighting_model'),placement='off')
         if resume:
             progress.note('同じ世界の保存済み照明判定・撮影画像を引き継いで再開します。')
         def lighting_progress(stage):
@@ -779,7 +779,7 @@ def run_studio_build(folder, session, progress):
                 loop_seconds = max(0, time.monotonic() - loop_timer)
             progress.phase('lighting' if stage == 'searching' else 'finalizing')
         output = lighting_search.run_search(folder, resume=resume,minutes=session['settings']['minutes'],
-            model=session['settings'].get('lighting_model'), progress=lighting_progress)
+            model=session['settings'].get('lighting_model'), placement='off', progress=lighting_progress)
         save(output / 'studio_timing.json', {'started_at': lighting_started, 'completed_at': now(),
             'loop_seconds': loop_seconds, 'total_seconds': max(0, time.monotonic() - lighting_timer)})
     summary = read(output / 'summary.json')

@@ -31,6 +31,11 @@ def duration(seconds):
     return f'{seconds // 3600} 時間 {(seconds % 3600 + 59) // 60} 分'
 
 
+def can_open_evaluation(state):
+    return bool(state.get('evaluation_dir') or (
+        state.get('build_dir') and (Path(state['build_dir']) / 'result.json').is_file()))
+
+
 class Desktop:
     def __init__(self, window, demo=False, session_folder=None, studio=None):
         self.window = window
@@ -81,6 +86,7 @@ class Desktop:
         self.evaluation_viewer = EvaluationViewer()
         self.evaluation_trial = None
         self.evaluation_default = None
+        self.evaluation_origin = None
         self.evaluation_restart_pending = False
         self._closed = False
         self.screen = ''
@@ -157,7 +163,8 @@ class Desktop:
         ttk.Button(shortcuts,text='A/B評価',command=self.evaluation_setup,
                    style='Link.TButton').pack(side='left',padx=10)
 
-    def evaluation_setup(self, folder=None):
+    def evaluation_setup(self, folder=None, *, origin=None):
+        self.evaluation_origin = origin
         if folder:
             self.evaluation_default = str(folder)
             relative = Path(folder).resolve()
@@ -189,7 +196,7 @@ class Desktop:
         for title, value in [('Questで評価', 'vr'), ('PCで評価', 'desktop')]:
             ttk.Radiobutton(modes, text=title, value=value, variable=self.evaluation_mode).pack(side='left', padx=(0, 24))
         self.button(self.body, '評価を始める', self.begin_evaluation, True)
-        self.button(self.body, '戻る', self.menu)
+        self.button(self.body, '戻る', self.leave_evaluation)
 
     def choose_evaluation_folder(self):
         from streetlab.world_evaluation import load_set, SETS
@@ -231,6 +238,9 @@ class Desktop:
         self.evaluation_b.pack(side='left')
         self.evaluation_message = tk.StringVar(self.window, 'A・Bを選ぶと世界を表示します。')
         ttk.Label(self.body, textvariable=self.evaluation_message, style='Muted.TLabel', wraplength=900).pack(anchor='w', pady=(8, 12))
+        self.evaluation_final = self.button(self.body, '比較を終えて世界を見る', self.open_evaluation_final, True)
+        ttk.Label(self.body, text='AとBの表示が済むと、完成した世界に進めます。',
+                  style='Muted.TLabel').pack(anchor='w', pady=(0, 12))
         controls = ttk.Frame(self.body)
         controls.pack(anchor='w', side='bottom', pady=12)
         for text, command in [('別の評価／世界を選ぶ', self.next_evaluation), ('戻る', self.leave_evaluation)]:
@@ -238,25 +248,58 @@ class Desktop:
         self.update_evaluation()
 
     def show_evaluation(self, label):
-        try:
-            self.evaluation_viewer.show(self.evaluation_trial, label)
-            self.notice.set('')
-        except (ValueError, OSError) as error:
-            self.notice.set(str(error) if isinstance(error, ValueError) else '世界の表示を開始できませんでした。')
+        self.display_evaluation(lambda: self.evaluation_viewer.show(self.evaluation_trial, label))
         self.update_evaluation()
 
+    def display_evaluation(self, show):
+        try:
+            show()
+            self.notice.set('')
+            return True
+        except (ValueError, OSError) as error:
+            self.notice.set(str(error) if isinstance(error, ValueError) else '世界の表示を開始できませんでした。')
+            return False
+
     def update_evaluation(self):
-        state = self.evaluation_viewer.state()
-        if state.get('message'):
-            self.evaluation_message.set(state['message'])
         if self.evaluation_restart_pending and not self.evaluation_viewer.running:
             self.evaluation_restart_pending = False
             self.evaluation_trial = None
-            self.evaluation_setup()
+            self.evaluation_setup(origin=self.evaluation_origin)
             return
+        state = (self.evaluation_viewer.state() if self.evaluation_viewer.trial is self.evaluation_trial
+                 else {'status': 'idle'})
+        if state.get('message'):
+            self.evaluation_message.set(state['message'])
         busy = state['status'] in {'loading', 'warming', 'connecting', 'closing'}
         self.evaluation_a.configure(state='disabled' if busy else 'normal')
         self.evaluation_b.configure(state='disabled' if busy else 'normal')
+        both_viewed = self.evaluation_trial.public_state()['viewed'] == ['A', 'B']
+        self.evaluation_final.configure(state='normal' if both_viewed and not busy else 'disabled')
+
+    def open_evaluation_final(self):
+        if not self.display_evaluation(lambda: self.evaluation_viewer.show_final(self.evaluation_trial)):
+            return
+        self.page('evaluation_final', 'ループ後の世界')
+        self.evaluation_final_message = tk.StringVar(self.window)
+        ttk.Label(self.body, textvariable=self.evaluation_final_message, style='Muted.TLabel',
+                  wraplength=900).pack(anchor='w', pady=(8, 12))
+        self.evaluation_final_reopen = self.button(self.body, 'もう一度表示する', self.open_evaluation_final)
+        self.button(self.body, 'A/B評価に戻る', self.return_to_evaluation, True)
+        self.update_evaluation_final()
+
+    def update_evaluation_final(self):
+        state = self.evaluation_viewer.state()
+        closed = state['status'] == 'closed'
+        message = '表示を閉じました。もう一度開けます。' if closed else state.get('message', '')
+        self.evaluation_final_message.set(message)
+        self.evaluation_final_reopen.configure(state='normal' if closed or state['status'] == 'error' else 'disabled')
+
+    def return_to_evaluation(self):
+        if self.evaluation_viewer.running:
+            last_label = self.evaluation_trial.value['views'][-1]['label']
+            if not self.display_evaluation(lambda: self.evaluation_viewer.show(self.evaluation_trial, last_label)):
+                return
+        self.evaluation_page()
 
     def next_evaluation(self):
         if self.evaluation_viewer.running:
@@ -265,12 +308,17 @@ class Desktop:
             self.update_evaluation()
             return
         self.evaluation_trial = None
-        self.evaluation_setup()
+        self.evaluation_setup(origin=self.evaluation_origin)
 
     def leave_evaluation(self):
         self.evaluation_restart_pending = False
         self.evaluation_viewer.close()
-        self.menu()
+        self.evaluation_trial = None
+        origin, self.evaluation_origin = self.evaluation_origin, None
+        if origin:
+            self.submit(lambda: self.studio.state(origin))
+        else:
+            self.menu()
 
     def view_worlds(self):
         from streetlab.world_viewer import Viewer
@@ -392,7 +440,7 @@ class Desktop:
         self.prompt_input=self.text(self.prompt_frame,4)
         ttk.Button(self.prompt_frame,text='街の構造を追加',command=lambda:self.add_street_geometry(self.prompt_input)).pack(anchor='w',pady=(0,6))
         if not self.demo:
-            ttk.Button(self.prompt_frame,text='AIで路地の説明を具体化',command=lambda:self.refine_street_prompt(self.prompt_input)).pack(anchor='w',pady=(0,6))
+            ttk.Button(self.prompt_frame,text='AIで世界の説明を具体化',command=lambda:self.refine_street_prompt(self.prompt_input)).pack(anchor='w',pady=(0,6))
         ttk.Label(self.prompt_frame,text='一括JSONから世界名・季節・現地時刻を読み込みます。準備と照明ループの時間はこの画面で指定します。',
                   style='Muted.TLabel',wraplength=920).pack(anchor='w')
         if self.demo:
@@ -481,7 +529,7 @@ class Desktop:
         ttk.Label(self.body, text='AtlasのAPIキーは不要です。清掃・評価にはHPC接続を使います。\n'
                   '照明条件は世界の保存済み設定を引き継ぎ、設定がなければ既定のプラハ・日時を使います。',
                   style='Muted.TLabel', wraplength=900).pack(anchor='w', pady=(0, 15))
-        ttk.Label(self.body, text='空・窓／街灯・道と視点を共通の時間内で準備します。未完の追加確認を省略し、保存・初期撮影後に照明ループへ進みます。',
+        ttk.Label(self.body, text='空・道と視点を共通の時間内で準備します。未完の追加確認を省略し、保存・初期撮影後に照明ループへ進みます。',
                   style='Muted.TLabel', wraplength=900).pack(anchor='w', pady=(0, 10))
         self.existing_start = self.button(self.body, '自動処理を開始', self.begin_existing, True)
         self.button(self.body, '実行一覧', self.catalogue)
@@ -517,6 +565,17 @@ class Desktop:
             pass
 
     def update_model_picker(self):
+        if self.screen == 'review' and not self.current['settings'].get('existing_source'):
+            current = self.current['settings'].get('lighting_model', '')
+            available = self.model_catalogue['choices'] if self.model_catalogue else {}
+            options = tuple(dict.fromkeys([current, *available])) if current else tuple(available)
+            model = self.review_fields['lighting_model']
+            model.configure(values=options)
+            if model.get() not in options:
+                model.set(current)
+            self.model_refresh.configure(state='disabled' if self.model_loading else 'normal')
+            self.model_message.set('利用できる評価モデルを確認しています…' if self.model_loading else self.model_error)
+            return
         if self.screen not in {'setup', 'existing_setup'}:
             return
         existing = self.screen == 'existing_setup'
@@ -905,7 +964,7 @@ class Desktop:
                 self.notice.set('詳細化中に入力が編集されたため、現在の文を保持しました。詳細化の結果は制作記録に保存されています。')
                 return
             widget.delete('1.0','end');widget.insert('1.0',revised)
-            self.notice.set('路地の説明を具体化しました。内容を確認してから進めてください。世界生成はまだ開始していません。')
+            self.notice.set('世界の説明を具体化しました。内容を確認してから進めてください。')
         self.submit(operation,applied)
 
     def prompt(self):
@@ -916,7 +975,7 @@ class Desktop:
         self.input=self.text(self.body,9 if direct else 15)
         previous=[message['content'] for message in self.current['messages'] if message['role']=='user']
         if previous:self.input.insert('1.0',previous[-1])
-        if direct and not self.demo:self.button(self.body,'AIで路地の説明を具体化',lambda:self.refine_street_prompt(self.input))
+        if direct and not self.demo:self.button(self.body,'AIで世界の説明を具体化',lambda:self.refine_street_prompt(self.input))
         self.button(self.body,'内容を確認する',self.prepare_direct,True)
         self.button(self.body,'一覧へ',self.catalogue)
 
@@ -949,11 +1008,42 @@ class Desktop:
             return
         # The explicit create click follows the review and credit-use notice.
         data = {'confirm_paid': True} if action == 'generate' else {}
-        if action == 'generate' and self.retry_key.get():
-            self.studio.keys[self.current['id']] = self.retry_key.get()
-            self.retry_key.delete(0, 'end')
+        if action == 'generate' and self.screen == 'review':
+            review = {name: field.get().strip() for name, field in self.review_fields.items()}
+            edited = {name: value for name, value in review.items()
+                      if value != self.current['settings'].get(name, '')}
+            if edited:
+                data['review_settings'] = edited
         identifier = self.current['id']
         self.submit(lambda: self.studio.enqueue(identifier, action, data))
+
+    def review_settings_form(self, parent, settings):
+        form = ttk.Frame(parent)
+        form.pack(fill='x', pady=(0, 12))
+        form.columnconfigure(1, weight=1)
+        name = ttk.Entry(form)
+        name.insert(0, settings.get('world_name', settings.get('name', '')))
+        model_row = ttk.Frame(form)
+        model = ttk.Combobox(model_row, state='readonly', height=15)
+        model.set(settings.get('lighting_model', ''))
+        model.pack(side='left', fill='x', expand=True)
+        self.model_refresh = ttk.Button(model_row, text='一覧を更新', command=self.refresh_models)
+        self.review_fields = {'world_name': name, 'lighting_model': model}
+        rows = [('世界の名前', name), ('評価モデル', model_row)]
+        if settings['mode'] != 'demo':
+            self.model_refresh.pack(side='left', padx=(12, 0))
+            key = ttk.Entry(form, show='●')
+            self.review_fields['api_key'] = key
+            rows.append(('Atlas APIキー（変更時のみ入力）', key))
+        for row, (label, widget) in enumerate(rows):
+            ttk.Label(form, text=label).grid(row=row, column=0, sticky='w', padx=(0, 16), pady=5)
+            widget.grid(row=row, column=1, sticky='ew', pady=5)
+        self.model_message = tk.StringVar(self.window)
+        ttk.Label(form, textvariable=self.model_message, style='Muted.TLabel', wraplength=540).grid(
+            row=len(rows), column=1, sticky='w')
+        self.update_model_picker()
+        if settings['mode'] != 'demo' and not self.model_catalogue and not self.model_error:
+            self.refresh_models()
 
     def review(self):
         if self.current['settings'].get('existing_source'):
@@ -971,18 +1061,20 @@ class Desktop:
         content = ttk.Frame(canvas)
         item = canvas.create_window((0, 0), window=content, anchor='nw')
         content.bind('<Configure>', lambda _event: canvas.configure(scrollregion=canvas.bbox(item)))
+        settings = self.current['settings']
+        self.review_settings_form(content, settings)
 
         c = self.current['conditions']
-        ttk.Label(content, text=('AIで具体化したAtlasへ送る英文' if c.get('prompt_refined') else 'Atlasへ送る英文（街の構造指定を追加済み）' if c.get('structure_added') else 'Atlasへ送る英文') if self.current['settings'].get('prompt_mode')=='atlas_ready' else
+        ttk.Label(content, text=('AIで具体化したAtlasへ送る英文' if c.get('prompt_refined') else 'Atlasへ送る英文（形状・奥行きの指定を追加済み）' if c.get('structure_added') else 'Atlasへ送る英文') if self.current['settings'].get('prompt_mode')=='atlas_ready' else
                   '世界の内容' if self.current['settings'].get('input_method')=='prompt' else '会話の要約',
                   style='Muted.TLabel').pack(anchor='w', pady=(8, 0))
         ttk.Label(content, text=c['world_description'], font=('Yu Gothic UI', 15)).pack(anchor='w', pady=12)
-        if c.get('prompt_refinement_fallback')=='street_capture':
-            ttk.Label(content, text='AIに接続できなかったため、元の説明に撮影と奥行きの指定を追加しました。',
-                      style='Muted.TLabel').pack(anchor='w',pady=(0,8))
-        elif c.get('prompt_refinement_fallback')=='response_rejected':
-            ttk.Label(content, text='AIの補足を使わず、元の説明をもとに準備しました。',
-                      style='Muted.TLabel').pack(anchor='w',pady=(0,8))
+        fallback = c.get('prompt_refinement_fallback')
+        if fallback:
+            reason = {'response_rejected': 'AIの補足を検証できなかったため',
+                      'not_configured': 'AIの接続設定が見つからなかったため'}.get(fallback, 'AIから補足を取得できなかったため')
+            result = '形状・奥行きの指定を追加しました。' if c.get('structure_added') else '元の説明を表示しています。'
+            ttk.Label(content, text=reason + '、' + result, style='Muted.TLabel').pack(anchor='w',pady=(0,8))
         place = ('照明の基準地点：' if c.get('location_usage') == 'lighting_reference' else '') + c.get('location', '')
         period=None if self.current['settings'].get('prompt_mode')=='atlas_ready' else TIMES.get(c.get('time_of_day'), c.get('time_of_day'))
         ttk.Label(content, text='  /  '.join(str(x) for x in [place, SEASONS.get(c.get('season'), c.get('season')),
@@ -999,12 +1091,10 @@ class Desktop:
             }.get(c.get('lighting_reference_fallback'),'基準地点を自動で決められなかったため')
             ttk.Label(content,text=fallback+'、既定の照明基準地点を使います。',style='Muted.TLabel').pack(anchor='w')
         demo = self.current['settings']['mode'] == 'demo'
-        settings = self.current['settings']
-        ttk.Label(content, text=f"準備全体：上限 {settings.get('sky_minutes', 20):g} 分　照明：{settings['minutes']:g} 分　評価モデル：{settings.get('lighting_model', '既存設定')}",
+        ttk.Label(content, text=f"準備全体：上限 {settings.get('sky_minutes', 20):g} 分　照明：{settings['minutes']:g} 分",
                   style='Muted.TLabel').pack(anchor='w', pady=20)
         if demo:
             ttk.Label(content, text='動作確認用の固定の街を準備します。', style='Muted.TLabel').pack(anchor='w')
-        self.retry_key = ttk.Entry(footer, show='●')
         if not demo:
             try:
                 from streetlab.atlas_budget import estimate
@@ -1019,8 +1109,6 @@ class Desktop:
                 ttk.Label(content,text=text,style='Muted.TLabel').pack(anchor='w',pady=6)
             except (OSError,ValueError,KeyError):pass
             ttk.Label(content, text='Atlasは画像・複数視点・3D再構成・GLB変換の各工程でクレジットを使用します。', style='Muted.TLabel').pack(anchor='w', pady=6)
-            ttk.Label(footer, text='APIキー再入力（初回入力済みなら空欄でOK）', style='Muted.TLabel').pack(anchor='w', pady=(8, 0))
-            self.retry_key.pack(fill='x', pady=5)
         self.button(footer, 'つくる', lambda: self.start('generate'), True).pack(side='left', padx=(0, 12))
         self.button(footer, '変更する', self.conversation).pack(side='left')
 
@@ -1029,7 +1117,8 @@ class Desktop:
         def resize(event):
             canvas.itemconfigure(item, width=event.width)
             for label in labels:
-                label.configure(wraplength=max(1, event.width - 12))
+                if isinstance(label, ttk.Label):
+                    label.configure(wraplength=max(1, event.width - 12))
 
         def scroll(event):
             canvas.yview_scroll(-event.delta // 2, 'units')
@@ -1177,10 +1266,7 @@ class Desktop:
                       style='Muted.TLabel', wraplength=920).pack(anchor='w', pady=10)
         if self.current['settings']['mode'] == 'demo':
             ttk.Label(self.body, text='動作確認用の固定の街です。会話の希望は街に反映していません。', style='Muted.TLabel').pack(anchor='w', pady=12)
-        self.pc_button = self.button(self.body, 'PCで入る', lambda: self.enter(False), True)
-        self.vr_button = self.button(self.body, 'Questで入る', lambda: self.enter(True))
-        if self.current['settings']['mode']=='live' and not self.current['settings'].get('existing_source'):
-            self.button(self.body,'屋根の追加補修（初回にも上空視点あり）',self.roof_page)
+        self.viewer = None
         if self.current.get('evaluation_dir'):
             folder = self.current['evaluation_dir']
             self.evaluation_default = folder
@@ -1188,13 +1274,15 @@ class Desktop:
             if relative.is_relative_to(backend.ROOT):
                 relative = relative.relative_to(backend.ROOT)
             backend.save(self.last_session.with_name('evaluation-default.json'), {'folder': str(relative)})
-            self.button(self.body, 'A/B評価へ', self.open_ready_evaluation)
-        elif self.current.get('build_dir') and (Path(self.current['build_dir']) / 'result.json').is_file():
-            identifier = self.current['id']
-            self.button(self.body, '評価用フォルダを作る',
-                        lambda: self.submit(lambda: self.studio.export_evaluation(identifier)))
-        self.viewer = ttk.Label(self.body, wraplength=920)
-        self.viewer.pack(anchor='w', pady=25)
+        if can_open_evaluation(self.current):
+            self.button(self.body, 'A/B評価へ', self.open_ready_evaluation, True)
+        else:
+            self.pc_button = self.button(self.body, 'PCで入る', lambda: self.enter(False), True)
+            self.vr_button = self.button(self.body, 'Questで入る', lambda: self.enter(True))
+            self.viewer = ttk.Label(self.body, wraplength=920)
+            self.viewer.pack(anchor='w', pady=25)
+        if self.current['settings']['mode']=='live' and not self.current['settings'].get('existing_source'):
+            self.button(self.body,'屋根の追加補修（初回にも上空視点あり）',self.roof_page)
         self.button(self.body, '一覧へ', self.catalogue)
         self.update_viewer()
         if self.current.get('recovery'):
@@ -1258,8 +1346,8 @@ class Desktop:
         # Export checks the current display profile; old 2K sets remain untouched.
         identifier=self.current['id']
         def opened(state):
-            self.current=state
-            self.evaluation_setup(state['evaluation_dir'])
+            if self.screen == 'ready' and self.current and self.current['id'] == identifier:
+                self.evaluation_setup(state['evaluation_dir'], origin=identifier)
         self.submit(lambda:self.studio.export_evaluation(identifier),opened)
 
     def enter(self, vr):
@@ -1267,6 +1355,8 @@ class Desktop:
         self.submit(lambda: self.studio.enter(identifier, vr=vr))
 
     def update_viewer(self):
+        if self.viewer is None:
+            return
         viewer = self.current.get('viewer') or {}
         busy = viewer.get('status') in {'starting', 'running'}
         for button in (self.vr_button, self.pc_button):
@@ -1338,7 +1428,10 @@ class Desktop:
         if row and row['status'] == 'ready':
             self.current = row
             self.render()
-            self.enter(False)
+            if can_open_evaluation(row):
+                self.open_ready_evaluation()
+            else:
+                self.enter(False)
 
     def export(self):
         path = filedialog.asksaveasfilename(parent=self.window, defaultextension='.json',
@@ -1378,6 +1471,8 @@ class Desktop:
                 self.update_file_viewer()
             elif self.screen == 'evaluation':
                 self.update_evaluation()
+            elif self.screen == 'evaluation_final':
+                self.update_evaluation_final()
         except (OSError, ValueError):
             self.notice.set('制作記録を読み込めませんでした。')
         if self.current:

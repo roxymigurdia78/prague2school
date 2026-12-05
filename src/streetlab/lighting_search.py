@@ -122,7 +122,6 @@ def capture_context(folder, placement='auto', placement_run=None):
         condition += f'、雲量 {result["cloud_cover"]:g}%'
     if night:
         spec['night'] = True
-        condition += '。夜の空、灯具や窓から路面・壁に届く光、光のない部分の暗さを評価'
     if placement_run is not None:
         anchors, unit, previous_layout = load_legacy_anchors(placement_run, result['dark_blend'])
         if not anchors:
@@ -136,6 +135,9 @@ def capture_context(folder, placement='auto', placement_run=None):
                 spec['placement'] = {'anchors': anchors, 'unit': unit, 'inventory': str(inventory)}
     if 'placement' in spec and not night:
         condition += '。街灯・窓の点灯がこの時刻に自然かも評価'
+    if night:
+        condition += ('。夜の空、灯具や窓から路面・壁に届く光、光のない部分の暗さを評価'
+                      if 'placement' in spec else '。夜の空と路面・壁の明るさを評価')
     if use_placement and placement == 'auto' and not night and 'placement' not in spec:
         print('確定済みの灯具・窓がないため、夕方・明け方は空とカメラの探索を続けます。', flush=True)
     if use_placement and (night or placement == 'on') and 'placement' not in spec:
@@ -664,7 +666,7 @@ def run_search(folder, *, output=None, resume=None, rounds=None, minutes=None, s
         raise ValueError('--resume には state.json がある探索フォルダを指定してください。')
     if parent is None:
         parent = source.parent if source else folder / (
-            'lighting_search_placement' if layout or spec.get('night') else 'lighting_search')
+            'lighting_search_placement' if layout else 'lighting_search')
     previous = read(source / 'state.json') if source else None
     minutes = DEFAULT_MINUTES if minutes is None else minutes
     if not math.isfinite(minutes) or minutes <= 0:

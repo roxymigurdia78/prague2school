@@ -9,6 +9,8 @@ from streetlab.atlas_client import read, save
 from streetlab.atlas_walk import export_cameras, pose
 from streetlab.sky_semantics import load_foreground, load_sky
 
+MASK_PLAN_REVISION = 2
+
 
 def crop_frame(frame, bounds):
     """Keep the world rays of a rectangular image crop at the original pose."""
@@ -90,28 +92,97 @@ def source_detail_crops(frame):
             if x+4 <= intr['cx'] < x+w-4 and y+4 <= intr['cy'] < y+h-4]
 
 
-def plan(directory, frames, *, source_details, output_directory=None):
+def route_detail_indices(frames):
+    """Pick the middle and far end of the issued, forward-facing eye-level views."""
+    origin, orientation = pose(frames[0])
+    forward = np.asarray(rotate(orientation, (0, 0, -1)))
+    forward[1] = 0
+    length = np.linalg.norm(forward)
+    if length < .5:
+        return []
+    forward /= length
+    candidates = []
+    for index, frame in enumerate(frames[1:], 1):
+        position, orientation = pose(frame)
+        offset = np.asarray(position) - origin
+        advance = float(offset @ forward)
+        heading = np.asarray(rotate(orientation, (0, 0, -1)))
+        alignment = float(heading @ forward)
+        if advance > 1e-5 and abs(offset[1]) <= .12 * advance and alignment > .65 and abs(heading[1]) < .35:
+            candidates.append((advance, alignment, index))
+    if not candidates:
+        return []
+    far = max(advance for advance, _, _ in candidates)
+    middle = [row for row in candidates if .3 * far <= row[0] <= .75 * far]
+    outer = [row for row in candidates if row[0] > .75 * far]
+    result = []
+    if middle:
+        result.append(min(middle, key=lambda row: (abs(row[0] - .55 * far), -row[1]))[2])
+    result.append(min(outer, key=lambda row: (abs(row[0] - .9 * far), -row[1]))[2])
+    return result
+
+
+def add_route_detail_cameras(result, frames, indices, masks):
+    """Render bounded details from the same SPZ at existing walking positions."""
+    for index in indices:
+        frame = frames[index]
+        intr = frame['camera']['intrinsics']
+        width, height = intr['width'], intr['height']
+        if width * 9 != height * 16:
+            continue
+        sky, foreground = masks.get(index, (None, None))
+        crop_mask = sky.copy() if sky is not None else np.zeros((height, width), dtype=bool)
+        crop_mask[:height//4] = True
+        added = []
+        for bounds in foreground_windows(crop_mask, None, factors=(.62, .55, .45)):
+            x0, y0, x1, y1 = bounds
+            if foreground is not None and not foreground[y0:y1, x0:x1].any():
+                continue
+            detail = reaimed_crop(frame, bounds)
+            if detail is not None:
+                camera = export_cameras([detail])[0]
+                if camera not in result['cameras'] and len(result['cameras']) < 512:
+                    result['cameras'].append(camera)
+                    added.append(list(bounds))
+            if len(added) == 2 or len(result['cameras']) == 512:
+                break
+        if added:
+            result['route_detail_views'].append({'frame_index': index, 'windows': added})
+
+
+def plan(directory, frames, *, source_details, use_sky_masks=True, output_directory=None):
     """Use exactly the capture masks paired with the reconstruction frames."""
     directory = Path(directory)
     plan_file = (Path(output_directory) if output_directory is not None else directory) / 'mesh_sky_views.json'
     if plan_file.is_file():
-        return read(plan_file)
+        saved_plan = read(plan_file)
+        if saved_plan.get('mask_plan_revision') == MASK_PLAN_REVISION:
+            return saved_plan
     capture = directory / 'sky_depth'
-    record = read(capture / 'capture.json') if (capture / 'capture.json').is_file() else {}
+    record = read(capture / 'capture.json') if use_sky_masks and (capture / 'capture.json').is_file() else {}
     source_rows = record.get('sources', [])
     selected = []
+    unmasked = []
     evidence = []
+    masks = {}
+    route_indices = route_detail_indices(frames) if source_details and frames else []
     if record.get('frames') == frames and len(source_rows) == len(frames):
         for index, (frame, (stage, number)) in enumerate(zip(frames, source_rows)):
             intr = frame['camera']['intrinsics']
             shape = intr['height'], intr['width']
             view_id = f'depth_{index:03d}'
-            sky = load_sky(capture, view_id, shape)
-            foreground = load_foreground(capture, view_id, shape)
+            try:
+                sky = load_sky(capture, view_id, shape)
+                foreground = load_foreground(capture, view_id, shape)
+            except (OSError, ValueError):
+                sky = foreground = None
             if sky is None or foreground is None:
                 evidence.append({'stage': stage, 'frame': number, 'status': 'no_mask'})
+                unmasked.append((index, frame))
                 continue
             sky = ndimage.binary_dilation(sky & ~foreground, iterations=3)
+            if index in route_indices:
+                masks[index] = sky, foreground
             windows = foreground_windows(sky, (intr['cx'], intr['cy']))
             selected.extend((index, crop_frame(frame, window)) for window in windows)
             reaimed = []
@@ -136,18 +207,24 @@ def plan(directory, frames, *, source_details, output_directory=None):
                              'sky_pixels': int(sky.sum()), 'windows': [list(bounds) for bounds in windows + reaimed],
                              'reaimed_windows': [list(bounds) for bounds in reaimed]})
     centers = {tuple(round(v, 7) for v in pose(frame)[0]) for _, frame in selected}
-    checked = sum(row['status'] == 'checked' for row in evidence)
     retained = len({index for index, _ in selected})
     # Keep the original banks if the full capture lacks enough review data.
     # An isolated or missing camera must not erase the far end of a street.
-    if len(centers) < 2 or checked != len(frames) or retained * 3 < len(frames) * 2:
-        result = {'status': 'insufficient_evidence', 'cameras': export_cameras(frames, source_details=source_details),
+    if len(centers) < 2 or retained * 3 < len(frames) * 2 or len(selected) + len(unmasked) > 512:
+        result = {'status': 'insufficient_evidence' if use_sky_masks else 'capture_frusta',
+                  'cameras': export_cameras(frames, source_details=source_details and len(frames) <= 508),
                   'views': evidence}
     else:
-        mesh_frames = [frame for _, frame in selected]
+        # Keep proven crops even when an unrelated frame lacks a mask.
+        mesh_frames = [frame for _, frame in sorted(selected + unmasked, key=lambda pair: pair[0])]
         # Detail cameras also stay within the source frustum.
-        if source_details and evidence[0]['sky_pixels'] == 0:
-            mesh_frames.extend(source_detail_crops(frames[0]))
-        result = {'status': 'foreground_frusta', 'cameras': export_cameras(mesh_frames), 'views': evidence}
+        if source_details and evidence[0].get('sky_pixels') == 0:
+            mesh_frames.extend(source_detail_crops(frames[0])[:512-len(mesh_frames)])
+        status = 'partial_foreground_frusta' if unmasked else 'foreground_frusta'
+        result = {'status': status, 'cameras': export_cameras(mesh_frames), 'views': evidence}
+    result['mask_plan_revision'] = MASK_PLAN_REVISION
+    result['route_detail_views'] = []
+    if route_indices:
+        add_route_detail_cameras(result, frames, route_indices, masks)
     save(plan_file, result)
     return result

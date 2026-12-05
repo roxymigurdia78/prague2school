@@ -126,7 +126,7 @@ def prepare_existing(directory, source, progress):
     config.update(world_dir=str(world_dir), existing_world_only=True, existing_source=str(source),
                   existing_source_sha256=digest, datetime_from_prompt=False, datetime_override=True)
     build_world.capture_mode(config, True)
-    config.setdefault('inventory', {})['enabled'] = True
+    config.setdefault('inventory', {})['enabled'] = False
     copied = []
     if metadata:
         for name in ('location.json', 'date_selection.json', 'time_selection.json', 'weather.json', 'atmosphere.json'):

@@ -383,7 +383,10 @@ class Trial:
     def source(self, label):
         if label not in {'A', 'B'}:
             raise ValueError('AまたはBを選んでください。')
-        row = self.manifest['worlds'][self.value['mapping'][label]]
+        return self.condition_source(self.value['mapping'][label])
+
+    def condition_source(self, condition):
+        row = self.manifest['worlds'][condition]
         path = local_file(self.folder, row['file'])
         if file_hash(path) != row['sha256']:
             raise ValueError('世界のファイルが保存時から変更されています。元の評価フォルダを使ってください。')
@@ -421,7 +424,7 @@ class Trial:
 
 
 class EvaluationViewer:
-    """One persistent Blender process; commands contain generic A/B labels only."""
+    """One Blender process for anonymous comparisons and the subsequent preview."""
     def __init__(self):
         self.process = None
         self.trial = None
@@ -433,11 +436,19 @@ class EvaluationViewer:
         return self.process is not None and self.process.poll() is None
 
     def show(self, trial, label):
+        self.display(trial, label, trial.source(label))
+
+    def show_final(self, trial):
+        if set(trial.public_state()['viewed']) != {'A', 'B'}:
+            raise ValueError('AとBの両方を表示してから、ループ後の世界に進んでください。')
+        self.display(trial, 'ループ後の世界', trial.condition_source('after'))
+
+    def display(self, trial, label, source_and_scene):
         if self.running and self.closing:
             raise ValueError('表示の終了を待ってから、もう一度選んでください。')
         if self.running and self.trial.directory != trial.directory:
             raise ValueError('前の評価の表示を閉じてから、次の参加者へ進んでください。')
-        source, scene = trial.source(label)
+        source, scene = source_and_scene
         request_id = str(uuid.uuid4())
         request = {'id': request_id, 'label': label, 'world': str(source), 'scene': scene}
         self.trial = trial
@@ -472,7 +483,8 @@ class EvaluationViewer:
             return {'status': 'closed', 'message': '表示を閉じました。A・Bを選ぶと再び表示できます。'}
         if self.closing:
             return {'status': 'closing', 'message': '表示を終了しています…'}
-        if state.get('id') == self.request_id and state.get('status') == 'running':
+        if (state.get('id') == self.request_id and state.get('status') == 'running'
+                and state.get('label') in {'A', 'B'}):
             self.trial.viewed(state['label'], self.request_id, state.get('display_settings'))
         return state
 
