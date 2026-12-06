@@ -145,17 +145,31 @@ def run(folder,source,config,stage,started_at=None,prior_seconds=0,resume_from=N
         budget.update(limited_steps=limited,elapsed_seconds=time.monotonic()-start)
         save(budget_file,budget)
     base=root/'base'
-    required=('street_clean.blend','street_relight.blend','street_relight.glb','views.json')
+    indoor=config.get('preserve_interior',False)
+    if indoor:
+        with source.open('rb') as stream:
+            digest=hashlib.file_digest(stream,'sha256').hexdigest()
+        base=root/('indoor-'+digest[:16])
+        print('屋内の準備: GLBの天井と床を保持し、形状から撮影地点を決めます。',flush=True)
+    required=REQUIRED_SKY_FILES if indoor else ('street_clean.blend','street_relight.blend','street_relight.glb','views.json')
     if not all((base/name).is_file() for name in required):
         from streetlab.sky_cleanup import find_blender
         request=root/'base_request.json';save(request,{'source':str(source),'output':str(base)})
-        print('準備: 再開用の世界を保存',flush=True)
+        print('準備: 元の形状から照明用の世界を保存',flush=True)
         with (root/'base.log').open('w',encoding='utf-8') as log:
             result=subprocess.run([str(find_blender()),'--background','--factory-startup','--disable-autoexec',
                 '--python-exit-code','1','--python',str(CODE_DIR/'preparation_base_blender.py'),'--',str(request)],
                 stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT)
         if result.returncode or not all((base/name).is_file() for name in required):
             raise PipelineError('preparation_base_failed','local','再開用の世界を保存できませんでした。build/preparation/base.log を確認してください。')
+    if indoor:
+        summary={'limit_minutes':minutes,'elapsed_seconds':time.monotonic()-start,'limited_steps':[],
+                 'bounded':True,'preserve_interior':True,'fallback_capture':True,'inventory_missing':True,
+                 'sky_geometry_checkpoint':str(base),'sky_review_incomplete':False,'sky_baseline_only':False}
+        save(folder/'preparation_summary.json',summary)
+        budget.update(status='complete',elapsed_seconds=summary['elapsed_seconds'])
+        save(budget_file,budget)
+        return None,base,None,None,summary
     cached=read(root/'cleanup_response.json',{})
     resume_roads=False
     if resume_from in {'road_recognition_and_camera_planning','initializing_and_rendering','initializing','complete'} and cached.get('status')=='complete':

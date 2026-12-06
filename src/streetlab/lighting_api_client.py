@@ -136,6 +136,11 @@ class LightingAPI:
             raise RuntimeError('照明APIのモデル名・版・判定が開始時と一致しません。')
         return result
 
+    def compare_photos(self, left, right, condition):
+        """Compare a pair of already aligned perspective PNGs."""
+        images = [base64.b64encode(path.read_bytes()).decode('ascii') for path in (left, right)]
+        return self.compare(images, condition)
+
     def __call__(self, left, right, condition):
         from PIL import Image
 

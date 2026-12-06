@@ -180,7 +180,7 @@ def polygon_sky_mask(shape, polygons):
     return result
 
 
-CLEANUP_ALGORITHM = 'semantic-and-atlas-roof-evidence-20261130-v17'
+CLEANUP_ALGORITHM = 'semantic-and-atlas-free-space-20261205-v18'
 
 
 def cleanup_fingerprint(config, analysis, protection):

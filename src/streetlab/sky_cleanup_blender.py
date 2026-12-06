@@ -647,17 +647,23 @@ def apply(output, config):
     overhead_faces=0
     roof_extension_faces=0
     reference_sky_faces=0
+    archived_sky_report={'views':0,'removed_faces':0}
     atlas_fragment_rounds=[]
     observations=[]
+    archived_observations=[]
     if semantic_mode and len(objects)==1 and config.get('source_up','gltf')=='gltf':
         from streetlab.atlas_sky_geometry import (
-            peel_airborne_fragments, roof_observations, select_overhead, select_reference_sky,
-            select_roof_extensions,
+            archived_sky_observations, peel_airborne_fragments, roof_observations,
+            select_archived_free_space, select_overhead, select_reference_sky, select_roof_extensions,
         )
         try:
             observations=roof_observations(config['source'])
         except (OSError,ValueError,RuntimeError,KeyError,IndexError) as exc:
             print('Archived Atlas roof evidence unavailable:',type(exc).__name__,flush=True)
+        try:
+            archived_observations=archived_sky_observations(config['source'])
+        except (OSError,ValueError,RuntimeError,KeyError,IndexError,TypeError) as exc:
+            print('Archived Atlas free-space evidence unavailable:',type(exc).__name__,flush=True)
     for obj in objects:
         mesh = obj.data
         face_ids = np.arange(len(mesh.polygons))
@@ -722,6 +728,18 @@ def apply(output, config):
                 mask[reference_sky]=True
                 reference_sky_faces=len(reference_sky)
                 print('Sky confirmed in the original reference view:',reference_sky_faces,flush=True)
+        if archived_observations:
+            span=views['height_high']-views['height_low']
+            minimum_z=config.get('min_z')
+            protected=ensure_protected_owners(region_views,trees).get(obj.name,set())
+            foreground=getattr(region_views,'foreground_faces',{}).get(obj.name,np.zeros_like(mask))
+            supported_mask=mask | foreground
+            archive_faces,archived_sky_report=select_archived_free_space(
+                world_xyz,indices,supported_mask,height_gate-span*.115 if minimum_z is None else minimum_z,
+                span,archived_observations,protected)
+            mask[archive_faces]=True
+            print('Archived Atlas sky and free space:',len(archive_faces),'faces in',
+                  archived_sky_report['views'],'reference views',flush=True)
         if overhead_faces:
             fragments,atlas_fragment_rounds=peel_airborne_fragments(
                 world_xyz,indices,mask,height_gate,views['height_high']-views['height_low'],
@@ -793,6 +811,7 @@ def apply(output, config):
         "overhead_sheet_faces":overhead_faces,
         "roof_extension_faces":roof_extension_faces,
         "reference_sky_faces":reference_sky_faces,
+        "archived_sky_consensus":archived_sky_report,
         "atlas_fragment_rounds":atlas_fragment_rounds,
         "original_faces":original_faces,"maximum_upper_edge":maximum_edge,
         "floater_components":len(floater_details),"floater_faces":sum(d['faces'] for d in floater_details),

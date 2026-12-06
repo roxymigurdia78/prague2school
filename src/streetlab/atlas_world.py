@@ -10,11 +10,12 @@ import time
 
 from streetlab.atlas_client import Client, failure, read, save, valid_glb
 from streetlab.atlas_cameras import plan
-from streetlab.atlas_inputs import (scene_prompt, image_sources, upload_images, write_preview,
+from streetlab.atlas_inputs import (scene_prompt, image_sources, upload_images, write_preview, remove_layout,
                                    shared_scene_prompt, is_prague_street, is_canal_walk,
                                    BRIDGE_CAPTURE_GUIDANCE, STREET_CAPTURE_GUIDANCE, SUPPLEMENTARY_DETAIL_PREFIX)
 from streetlab.paths import ROOT, CODE_DIR
 from streetlab.pipeline_errors import PipelineError
+from streetlab.world_reference import indoor_scene
 
 PROFILES = ('atlas-refined', 'atlas-draft')
 LABELS = {'text': '世界の基準画像を生成', 'pose': 'カメラと深度を推定',
@@ -87,6 +88,8 @@ def request(prompt, profile='atlas-refined', *, images=None):
     # The reviewed Mac prompt remains byte-identical in the manual-input flow.
     _,cfg['capture_layout'] = scene_prompt(prompt.strip(),cfg.get('capture_layout','surround'))
     scene=prompt.split('Photorealistic eye-level view, immersive, as if standing in the street.')[0]
+    if indoor_scene(remove_layout(scene)):
+        cfg.update(prevent_sky_geometry=False, mask_sky_depth=False, skyline_views=False)
     canal_walk = is_canal_walk(scene.partition(SUPPLEMENTARY_DETAIL_PREFIX)[0])
     bridge_walk = BRIDGE_CAPTURE_GUIDANCE in scene
     if (cfg.get('prompt_layout_revision')=='prague-passage-v5' and cfg['capture_layout']=='street'

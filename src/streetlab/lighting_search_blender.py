@@ -1,4 +1,4 @@
-"""Recreate the cameras of a finished road capture and render one lighting candidate."""
+"""Recreate the recorded cameras and render one lighting candidate."""
 import json
 from pathlib import Path
 import sys
@@ -18,11 +18,21 @@ def install_cameras(scene, views):
     names = []
     for record in views:
         data = bpy.data.cameras.new(record['camera'])
-        data.type = 'PANO'
-        data.panorama_type = 'EQUIRECTANGULAR'
-        horizontal, vertical = record['coverage_degrees']
-        if abs(horizontal - 360) > 0.01 or abs(vertical - 180) > 0.01:
-            raise ValueError('照明探索には360度の道路パノラマが必要です。')
+        projection = record.get('type', 'PANO')
+        if projection == 'PANO':
+            horizontal, vertical = record['coverage_degrees']
+            if abs(horizontal - 360) > 0.01 or abs(vertical - 180) > 0.01:
+                raise ValueError('照明探索には360度の道路パノラマが必要です。')
+            data.type = 'PANO'
+            data.panorama_type = 'EQUIRECTANGULAR'
+        elif projection == 'PERSP':
+            data.type = 'PERSP'
+            data.sensor_fit = record['sensor_fit']
+            data.sensor_width = record['sensor_width_mm']
+            data.sensor_height = record['sensor_height_mm']
+            data.shift_x, data.shift_y = record['shift']
+        else:
+            raise ValueError(f'照明探索で使えないカメラ形式です: {projection}')
         data.lens = record['lens_mm']
         data.clip_start, data.clip_end = record['clip']
         camera = bpy.data.objects.new(data.name, data)

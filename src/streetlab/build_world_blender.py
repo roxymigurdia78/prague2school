@@ -20,6 +20,35 @@ def read(path):
     return json.loads(Path(path).read_text(encoding='utf-8-sig'))
 
 
+class IndoorFloorError(ValueError):
+    code = 'indoor_floor_unrecognized'
+
+
+def indoor_capture_position(scene, manifest):
+    """Find a clear camera on a real floor, using the Atlas viewpoint as the anchor."""
+    graph = bpy.context.evaluated_depsgraph_get()
+    anchor = Vector(manifest['camera_position'])
+    low, high = manifest['height_low'], manifest['height_high']
+    span = max(high - low, .01)
+    nominal_eye = span * .13
+    step = span * .12
+    up = Vector((0, 0, 1))
+    offsets = [(0, 0), (1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, 1), (1, -1), (-1, -1)]
+    for z in (anchor.z, low + span * .24):
+        for x, y in offsets:
+            probe = Vector((anchor.x + x * step, anchor.y + y * step, z))
+            hit, floor, normal, *_ = scene.ray_cast(graph, probe, -up, distance=span)
+            if not hit or normal.z < .5 or floor.z >= low + span * .55:
+                continue
+            gap = probe.z - floor.z
+            eye = gap if (x, y) == (0, 0) and nominal_eye * .5 <= gap <= nominal_eye * 2 else nominal_eye
+            raised = floor + up * (span * .001)
+            if scene.ray_cast(graph, raised, up, distance=eye * 1.20)[0]:
+                continue
+            return list(floor + up * eye)
+    raise IndoorFloorError('屋内の撮影位置を確保できません。元GLBの床とAtlasの開始位置を確認してください。')
+
+
 def main(request_file):
     request = read(request_file)
     planned_views=None
@@ -95,7 +124,13 @@ def main(request_file):
     scene.cycles.preview_samples=64
     scene.cycles.use_preview_denoising=True
     render_device = configure_gpu(scene)
-    opening_position=read(prepared/'views.json')['camera_position']
+    manifest = read(prepared / 'views.json')
+    bounded = request.get('preparation_summary') or {}
+    opening_position = manifest['camera_position']
+    positions = manifest.get('positions') or [opening_position]
+    if bounded.get('preserve_interior'):
+        opening_position = indoor_capture_position(scene, manifest)
+        positions = [opening_position]
     if request.get('capture_plan'):
         if planned_views:opening_position=[planned_views[0]['matrix_world'][i][3] for i in range(3)]
     configure_opening_view(scene,opening_position)
@@ -115,8 +150,6 @@ def main(request_file):
     if inventory:
         assert sum(obj.type=='EMPTY' and obj.name in ids for obj in scene.objects)==len(ids)
     assert sum(len(o.data.polygons) for o in scene.objects if o.type == 'MESH') == faces
-    manifest = read(prepared / 'views.json')
-    positions = manifest.get('positions') or [manifest['camera_position']]
     graph = bpy.context.evaluated_depsgraph_get()
     meshes = [o for o in scene.objects if o.type == 'MESH']
     corners = [o.matrix_world @ Vector(c) for o in meshes for c in o.bound_box]
@@ -131,7 +164,6 @@ def main(request_file):
                   'height_above_floor':height,'plan_image':view['image'],'projection':'equirectangular'}
                  for name,height,view in zip(names,heights,capture_plan['views'])]
         positions=[]
-    bounded=request.get('preparation_summary') or {}
     for position in positions[:3]:
         if bounded.get('fallback_capture') and names:
             break
@@ -196,6 +228,8 @@ def main(request_file):
     unverified=(request.get('preparation_summary') or {}).get('road_vlm_unverified_views',[])
     if request.get('capture_plan') and unverified:
         result['viewpoint_method']='Mask2Former road masks + verified 3D road geometry; unverified VLM street exits excluded'
+    if bounded.get('preserve_interior'):
+        result['viewpoint_method']='Indoor floor raycast; four horizontal views; original geometry preserved'
     (folder / 'result.json').write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding='utf-8')
     print(json.dumps(result, ensure_ascii=False, indent=2), flush=True)
 
@@ -206,7 +240,7 @@ if __name__ == '__main__':
     except Exception as exc:
         from streetlab.capture_world_blender import CaptureGroundError
         from streetlab.capture_plan import CapturePlanError
-        if isinstance(exc,(CaptureGroundError,CapturePlanError)):
+        if isinstance(exc,(CaptureGroundError,CapturePlanError,IndoorFloorError)):
             from streetlab.atlas_client import save
             save(Path(read(request_file)['output'])/'initialization_error.json',
                  {'code':exc.code,'message':str(exc)})

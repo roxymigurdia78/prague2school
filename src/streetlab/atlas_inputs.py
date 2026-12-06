@@ -5,6 +5,7 @@ import re
 from pathlib import Path
 
 from streetlab.atlas_client import failure, read, save
+from streetlab.world_reference import indoor_scene
 
 
 def add_street_geometry(text, suffix):
@@ -172,6 +173,10 @@ described above. Show distinct near, middle and far surfaces where the setting a
 Give existing edges, seams and junctions physical depth. Preserve the position of each object
 and leave the described gaps open as the viewpoint moves. Focus detail on the described area."""
 
+INDOOR_CAPTURE_GUIDANCE = """Indoor capture: retain the described ceiling, overhead structure,
+walls, floor and existing openings as part of the same interior. Keep their shape, materials
+and positions consistent between views. Show the scene from inside the space."""
+
 SCENE_DEPTH_GUIDANCE = """Spatial detail: build one continuous place with clearly separated foreground,
 middle distance and background. Nearby corners partly hide the surfaces farther along the route.
 Recesses, projecting edges and joins have physical depth. Keep the same outlines, gaps and
@@ -203,6 +208,8 @@ def is_canal_walk(description):
 
 def street_scene_kind(description):
     """Classify the physical scene for both prompt finishing and capture."""
+    if indoor_scene(description):
+        return None
     if is_canal_walk(description):
         return 'canal'
     if is_prague_street(description):
@@ -226,7 +233,8 @@ def remove_layout(description):
         description=re.sub(pattern,'',description)
     for layout in (TOWN_LAYOUT_V3,TOWN_LAYOUT_V2,STREET_LAYOUT,STREET_CAPTURE_GUIDANCE,
                    OPEN_SKY_GUIDANCE,CANAL_CAPTURE_GUIDANCE,CANAL_INITIAL_VIEW,SCENE_DEPTH_GUIDANCE,
-                   PRAGUE_MATERIAL_GUIDANCE,BRIDGE_CAPTURE_GUIDANCE,GENERAL_SCENE_GUIDANCE):
+                   PRAGUE_MATERIAL_GUIDANCE,BRIDGE_CAPTURE_GUIDANCE,GENERAL_SCENE_GUIDANCE,
+                   INDOOR_CAPTURE_GUIDANCE):
         description=description.replace(layout,'')
     return description.strip()
 
@@ -265,6 +273,9 @@ def town_prompt(text, config, suffix='', *, force=False, fallback_detail=False):
     description=text.rstrip()[:-len(suffix)].rstrip() if has_suffix else text.strip()
     description=remove_layout(description)
     original=description.partition(SUPPLEMENTARY_DETAIL_PREFIX)[0]
+    if indoor_scene(original):
+        result = '\n\n'.join((description, INDOOR_CAPTURE_GUIDANCE))
+        return result+'\n\n'+suffix if has_suffix else result
     kind = street_scene_kind(original)
     if kind == 'canal':
         if config.get('prompt_layout_revision') != 'street-capture-v6' or config.get('capture_layout') == 'surround':
@@ -309,6 +320,8 @@ def scene_prompt(prompt, layout='auto'):
     # The research lighting suffix mentions "standing in the street" even for
     # indoor worlds. Detect the user's physical scene, not that fixed suffix.
     description = prompt.split('Photorealistic eye-level view, immersive, as if standing in the street.')[0]
+    if indoor_scene(remove_layout(description)):
+        return prompt, 'surround'
     kind = street_scene_kind(description.partition(SUPPLEMENTARY_DETAIL_PREFIX)[0])
     if layout != 'surround' and kind in {'canal', 'bridge'}:
         return prompt, 'street'

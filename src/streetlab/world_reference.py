@@ -3,6 +3,24 @@ import copy
 import json
 import math
 from pathlib import Path
+import re
+
+
+def indoor_scene(prompt):
+    """Recognize an explicitly indoor setting from the main scene description."""
+    introduction = re.split(r'[.!?](?=\s|$)|[。！？\n]|\b(?:with|without|beside|outside|near|overlooking)\b',
+                            prompt.strip(), maxsplit=1, flags=re.I)[0]
+    if re.search(r'\b(?:outdoors?|open[- ]air|roofless|(?:no|not) indoors?|open to (?:the )?sky)\b|屋外|野外',
+                 introduction, re.I):
+        return False
+    if re.search(r'\bindoors?\b|屋内|室内', introduction, re.I):
+        return True
+    if re.search(r'\binterior\s+(?:courtyard|garden|square|plaza)\b', introduction, re.I):
+        return False
+    if re.search(r'\binterior\b', introduction, re.I):
+        return True
+    return bool(re.search(r'\binside (?:an? |the )?(?:[\w-]+\s+){0,3}'
+                          r'(?:room|hall|gym(?:nasium)?|warehouse)\b', introduction, re.I))
 
 
 def canonical_pose(camera):

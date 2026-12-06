@@ -107,10 +107,24 @@ def stage_atlas_capture(source, target, digest):
     save(target.parent / 'atlas_capture_source.json', {'source': str(original), 'sha256': digest})
 
 
+def load_capture_depth(path, shape):
+    import bpy
+
+    image = bpy.data.images.load(str(path.resolve()), check_existing=False)
+    try:
+        if tuple(image.size) != tuple(reversed(shape)):
+            return None
+        image.colorspace_settings.name = 'Non-Color'
+        values = np.empty(np.prod(shape) * image.channels, dtype=np.float32)
+        image.pixels.foreach_get(values)
+        return values.reshape((*shape, image.channels))[::-1, :, 0].copy()
+    finally:
+        bpy.data.images.remove(image)
+
+
 def roof_observations(source):
     """Use locally archived Atlas images and masks, with no API requests."""
     from streetlab.sky_semantics import load_foreground, load_sky, semantic_regions
-    import bpy
 
     directory = atlas_street_evidence(source)
     if directory is None:
@@ -133,21 +147,117 @@ def roof_observations(source):
         if sky is None or solid is None or not original.is_file():
             continue
         _, solid = semantic_regions(sky, margin=4, foreground=solid)
-        image = bpy.data.images.load(str(original.resolve()), check_existing=False)
-        try:
-            if tuple(image.size) != tuple(reversed(shape)):
-                continue
-            image.colorspace_settings.name = 'Non-Color'
-            values = np.empty(np.prod(shape) * image.channels, dtype=np.float32)
-            image.pixels.foreach_get(values)
-            depth = values.reshape((*shape, image.channels))[::-1, :, 0].copy()
-        finally:
-            bpy.data.images.remove(image)
-        if np.count_nonzero(solid & np.isfinite(depth) & (depth > 0)) < depth.size * .03:
+        depth = load_capture_depth(original, shape)
+        if depth is None or np.count_nonzero(solid & np.isfinite(depth) & (depth > 0)) < depth.size * .03:
             continue
         observations.append((camera, depth, solid))
         roofs += stage == 'roofs'
     return observations if roofs >= 2 else []
+
+
+def archived_sky_observations(source):
+    """Read a bounded mix of original roof, walking and initial captures."""
+    from streetlab.sky_semantics import load_foreground, load_sky, semantic_regions
+
+    directory = atlas_street_evidence(source)
+    if directory is None:
+        return []
+    capture = directory / 'sky_depth'
+    record = json.loads((capture / 'capture.json').read_text(encoding='utf-8'))
+    sources = record['sources']
+    roof_and_seed = [i for i, (stage, _) in enumerate(sources) if stage in {'roofs', 'pose'}]
+    others = [i for i, (stage, _) in enumerate(sources) if stage not in {'roofs', 'pose'}]
+    selected = roof_and_seed[:12]
+    count = min(len(others), 24 - len(selected))
+    selected.extend(others[i] for i in np.linspace(0, len(others) - 1, count, dtype=int))
+    observations = []
+    for index in selected:
+        stage, number = sources[index]
+        try:
+            camera = record['original_frames'][index]['camera']
+            intr = camera['intrinsics']
+            shape = intr['height'], intr['width']
+            view = f'depth_{index:03d}'
+            sky = load_sky(capture, view, shape)
+            foreground = load_foreground(capture, view, shape)
+            path = directory / f'{stage}_assets/frames_{number}_depth_depthAsset.exr'
+            if sky is None or foreground is None or not path.is_file():
+                continue
+            depth = load_capture_depth(path, shape)
+            if depth is None or foreground.mean() < .01 or sky.mean() > .85:
+                continue
+            origin, quaternion = canonical_pose(camera)
+            rotation = np.column_stack([rotate(quaternion, axis) for axis in np.eye(3)])
+            sky_core, solid_core = semantic_regions(sky & ~foreground, margin=4, foreground=foreground)
+            depth[~foreground | ~np.isfinite(depth) | (depth <= 0)] = 0
+            observations.append((origin, rotation, intr, sky_core, solid_core, depth))
+        except (OSError, ValueError, RuntimeError, KeyError, IndexError, TypeError):
+            continue  # An unavailable capture contributes neither support nor contradiction.
+    return observations
+
+
+def archive_votes(samples, observation, height_span):
+    """Classify projected samples as empty space, with surface support as a veto."""
+    origin, rotation, intr, sky, solid, depth = observation
+    local = (samples - origin) @ rotation
+    z = -local[:, 2]
+    denominator = np.maximum(z, .001)
+    u = intr['fx'] * local[:, 0] / denominator + intr['cx']
+    v = intr['cy'] - intr['fy'] * local[:, 1] / denominator
+    h, w = depth.shape
+    inside = np.flatnonzero((z > .001) & (u >= 4) & (u < w - 4) & (v >= 4) & (v < h - 4))
+    x, y = u[inside].astype(int), v[inside].astype(int)
+    measured = depth[y, x]
+    difference = measured - z[inside]
+    empty = np.zeros(len(samples), dtype=bool)
+    surface = empty.copy()
+    # A point well in front of observed solid depth occupies empty space.
+    # Behind a solid surface the image provides no reliable classification.
+    empty[inside] = sky[y, x] | (solid[y, x] & (measured > 0)
+                               & (difference > np.maximum(measured * .18, height_span * .065)))
+    surface[inside] = (measured > 0) & (np.abs(difference) <= np.maximum(measured * .10, height_span * .02))
+    return empty, surface
+
+
+def select_archived_free_space(points, triangles, removed, minimum_z, height_span,
+                               observations, protected=()):
+    """Remove residual upper faces only with independent, calibrated observations."""
+    empty = np.empty(0, dtype=np.int32)
+    report = {'views': len(observations), 'removed_faces': 0}
+    if len(observations) < 2 or not np.isfinite(height_span) or height_span <= 0:
+        return empty, report
+    origins = np.asarray([row[0] for row in observations])
+    separated = np.linalg.norm(origins[:, None] - origins[None, :], axis=2) >= height_span * .035
+    if not separated.any():
+        return empty, report
+    candidates = np.flatnonzero(~removed & (points[triangles, 2].min(axis=1) >= minimum_z))
+    if protected:
+        candidates = candidates[~np.isin(candidates, list(protected))]
+    selected = []
+    weights = np.asarray([[1, 0, 0], [0, 1, 0], [0, 0, 1], [.5, .5, 0],
+                          [0, .5, .5], [.5, 0, .5], [1/3, 1/3, 1/3]])
+    for start in range(0, len(candidates), 16384):
+        ids = candidates[start:start + 16384]
+        corners = points[triangles[ids]][:, :, [0, 2, 1]].copy()
+        corners[:, :, 2] *= -1  # Blender Z-up to Atlas Y-up.
+        samples = (weights @ corners).reshape(-1, 3)
+        votes = []
+        veto = np.zeros(len(ids), dtype=bool)
+        for observation in observations:
+            positive, surface = archive_votes(samples, observation, height_span)
+            votes.append(positive.reshape(-1, len(weights)).all(axis=1))
+            veto |= surface.reshape(-1, len(weights)).any(axis=1)
+        votes = np.asarray(votes)
+        corroborated = np.zeros(len(ids), dtype=bool)
+        for i, row in enumerate(votes):
+            corroborated |= row & votes[separated[i]].any(axis=0)
+        selected.append(ids[corroborated & ~veto])
+    faces = np.concatenate(selected) if selected else empty
+    if len(faces) > max(1, len(triangles) * .02):
+        report['withheld_faces'] = len(faces)
+        return empty, report
+    report['removed_faces'] = len(faces)
+    return faces, report
 
 
 def select_overhead(points, triangles, floor_cutoff, height_span, observations):
