@@ -6,21 +6,54 @@ from pathlib import Path
 import re
 
 
+OPEN_AIR = re.compile(r'\b(?:outdoors?|open[- ]air|roofless|open to (?:the )?sky|open sk(?:y|ies)|above (?:the )?water)\b|屋外|野外|青空の下', re.I)
+UNDERWATER = re.compile(
+    r'\b(?:underwater(?![- ]themed)|submerged|sea\s*floor|ocean floor|seabed|'
+    r'(?:below|beneath|under) (?:the )?(?:water surface|surface of (?:the water|the sea|the ocean|a lake)|waves))\b|水中|海底|湖底|水面下',
+    re.I,
+)
+INDOOR = re.compile(
+    r'\b(?:indoors?|interior(?!\s+(?:courtyard|garden|square|plaza)\b)|'
+    r'(?:inside|within) (?:an? |the )?(?:[\w-]+\s+){0,3}'
+    r'(?:room|hall|gym(?:nasium)?|warehouse|building|cabin|spacecraft|spaceship|cave|tunnel)|'
+    r'(?:in|set in) (?:an? |the )?(?:[\w-]+\s+){0,2}(?:cave|tunnel|cabin)|'
+    r'enclosed\s+(?:room|hall|arena|cabin|passage|tunnel)|'
+    r'living room|bedroom|control room|cockpit|engine room)\b|屋内|室内|船内|洞窟の中|トンネル内',
+    re.I,
+)
+ENCLOSURE = re.compile(r'\b(?:covered\s+(?:passage|walkway|arcade)|cabin|cave|tunnel|ceiling)\b|天井|洞窟|トンネル', re.I)
+TRANSITION = re.compile(r'\b(?:opens? onto|leads? (?:into|out|to)|connects? (?:the|to)|emerges? (?:into|from)|'
+                        r'transitions? (?:from|into)|(?:walks?|steps?) (?:into|out))\b|通り抜け|行き来|つなが', re.I)
+VIEWPOINT = re.compile(r'\b(?:camera|viewpoint|viewer|scene) (?:is|stands?|stays?|starts?|remains?)\s+([^.!?\n]+)', re.I)
+
+
+def scene_environment(prompt):
+    """Classify the occupied space, keeping an adjacent feature distinct from it."""
+    description = prompt.split('\n\n', 1)[0].strip()
+    opening = re.split(r'[.!?](?=\s|$)|[。！？\n]', description, maxsplit=1)[0]
+    introduction = re.split(r'\b(?:with|without|beside|outside|near|overlooking|next to|alongside|looking toward)\b',
+                            opening, maxsplit=1, flags=re.I)[0]
+    # A traversable transition or a covered outdoor section needs per-view
+    # review. Windows and descriptions of adjacent interiors don't trigger it.
+    if (OPEN_AIR.search(description) and (INDOOR.search(description) or
+            UNDERWATER.search(description) or ENCLOSURE.search(description)) and TRANSITION.search(description)):
+        return 'mixed'
+    entry=VIEWPOINT.search(description)
+    if entry:
+        introduction=re.split(r'\b(?:with|looking|facing|overlooking|near|beside)\b',
+                              entry[1],maxsplit=1,flags=re.I)[0]
+    if OPEN_AIR.search(introduction):
+        return 'outdoor'
+    if UNDERWATER.search(introduction):
+        return 'underwater'
+    if INDOOR.search(introduction) and not re.search(r'\b(?:no|not) indoors?\b', introduction, re.I):
+        return 'indoor'
+    return 'unspecified'
+
+
 def indoor_scene(prompt):
-    """Recognize an explicitly indoor setting from the main scene description."""
-    introduction = re.split(r'[.!?](?=\s|$)|[。！？\n]|\b(?:with|without|beside|outside|near|overlooking)\b',
-                            prompt.strip(), maxsplit=1, flags=re.I)[0]
-    if re.search(r'\b(?:outdoors?|open[- ]air|roofless|(?:no|not) indoors?|open to (?:the )?sky)\b|屋外|野外',
-                 introduction, re.I):
-        return False
-    if re.search(r'\bindoors?\b|屋内|室内', introduction, re.I):
-        return True
-    if re.search(r'\binterior\s+(?:courtyard|garden|square|plaza)\b', introduction, re.I):
-        return False
-    if re.search(r'\binterior\b', introduction, re.I):
-        return True
-    return bool(re.search(r'\binside (?:an? |the )?(?:[\w-]+\s+){0,3}'
-                          r'(?:room|hall|gym(?:nasium)?|warehouse)\b', introduction, re.I))
+    """Recognize an explicitly indoor setting without treating mixed walks as rooms."""
+    return scene_environment(prompt) == 'indoor'
 
 
 def canonical_pose(camera):

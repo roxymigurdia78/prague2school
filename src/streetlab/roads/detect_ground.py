@@ -45,6 +45,9 @@ def detect(image_path, output_dir, processor, model, device):
     Image.fromarray((labels==sky_ids[0]).astype(np.uint8)*255).save(output_dir/'sky_mask.png')
     building_ids=[int(class_id) for class_id,name in model.config.id2label.items() if name.lower()=='building']
     Image.fromarray(np.isin(labels,building_ids).astype(np.uint8)*255).save(output_dir/'building_mask.png')
+    surface_ids=[int(class_id) for class_id,name in model.config.id2label.items()
+                 if name.casefold() in {'water','ceiling','roof','terrain','sand'}]
+    Image.fromarray(np.isin(labels,surface_ids).astype(np.uint8)*255).save(output_dir/'surface_mask.png')
     Image.composite(tinted, image, mask).save(output_dir / "overlay.png")
     report = {
         "model": MODEL_ID,

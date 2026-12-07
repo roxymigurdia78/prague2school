@@ -145,13 +145,16 @@ def run(folder,source,config,stage,started_at=None,prior_seconds=0,resume_from=N
         budget.update(limited_steps=limited,elapsed_seconds=time.monotonic()-start)
         save(budget_file,budget)
     base=root/'base'
-    indoor=config.get('preserve_interior',False)
-    if indoor:
+    preserve=config.get('preserve_interior',False)
+    environment=config.get('sky_environment','indoor' if preserve else 'unspecified')
+    if preserve:
         with source.open('rb') as stream:
             digest=hashlib.file_digest(stream,'sha256').hexdigest()
-        base=root/('indoor-'+digest[:16])
-        print('屋内の準備: GLBの天井と床を保持し、形状から撮影地点を決めます。',flush=True)
-    required=REQUIRED_SKY_FILES if indoor else ('street_clean.blend','street_relight.blend','street_relight.glb','views.json')
+        base=root/(environment+'-'+digest[:16])
+        message=('水中の準備: 水面と地形を保持し、形状から撮影地点を決めます。' if environment=='underwater'
+                 else '屋内の準備: GLBの天井と床を保持し、形状から撮影地点を決めます。')
+        print(message,flush=True)
+    required=REQUIRED_SKY_FILES if preserve else ('street_clean.blend','street_relight.blend','street_relight.glb','views.json')
     if not all((base/name).is_file() for name in required):
         from streetlab.sky_cleanup import find_blender
         request=root/'base_request.json';save(request,{'source':str(source),'output':str(base)})
@@ -162,9 +165,10 @@ def run(folder,source,config,stage,started_at=None,prior_seconds=0,resume_from=N
                 stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT)
         if result.returncode or not all((base/name).is_file() for name in required):
             raise PipelineError('preparation_base_failed','local','再開用の世界を保存できませんでした。build/preparation/base.log を確認してください。')
-    if indoor:
+    if preserve:
         summary={'limit_minutes':minutes,'elapsed_seconds':time.monotonic()-start,'limited_steps':[],
                  'bounded':True,'preserve_interior':True,'fallback_capture':True,'inventory_missing':True,
+                 'sky_environment':environment,'sky_policy':'preserve',
                  'sky_geometry_checkpoint':str(base),'sky_review_incomplete':False,'sky_baseline_only':False}
         save(folder/'preparation_summary.json',summary)
         budget.update(status='complete',elapsed_seconds=summary['elapsed_seconds'])
@@ -260,6 +264,7 @@ def run(folder,source,config,stage,started_at=None,prior_seconds=0,resume_from=N
              'sky_baseline_only':False,'sky_geometry_checkpoint':str(prepared),
              'sky_comparison_images_complete':latest.get('comparison_images_complete',False),
              'sky_review_incomplete':'cleanup' in limited or cleaned.get('sky_review_incomplete',False),
+             'sky_environment':environment,'sky_policy':'review',
              'bounded':True,'road_vlm_unverified_views':unverified,
              'resumed_at_roads':resume_roads and resume_from=='road_recognition_and_camera_planning',
              'resumed_saved_preparation':resume_roads}

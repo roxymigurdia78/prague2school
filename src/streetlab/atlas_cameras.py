@@ -22,6 +22,46 @@ def rotate(q, vector):
     return multiply(multiply(q, [*vector, 0]), [-q[0], -q[1], -q[2], q[3]])[:3]
 
 
+def depth_clearance(offset, inverse, intr, samples):
+    """Return the projected forward distance and the closest nearby observed surface."""
+    x,y,z=rotate(inverse,offset)
+    forward=-z
+    if forward<=0:
+        return None
+    u=intr['fx']*x/forward+intr['cx']
+    v=intr['cy']-intr['fy']*y/forward
+    width,height=intr['width'],intr['height']
+    if not (0<=u<width and 0<=v<height):
+        return None
+    near=sorted(samples,key=lambda sample:(sample[0]-u)**2+(sample[1]-v)**2)[:4]
+    if len(near)<4 or any(abs(px-u)>width*.10 or abs(py-v)>height*.10 for px,py,_ in near):
+        return None
+    return forward,min(depth for _,_,depth in near)
+
+
+def adjusted_offset(local, orientation, inverse, intr, samples, distance, placed):
+    """Try a shorter translation or an adjacent observed ray at the same height."""
+    minimum_move=distance*.015
+    separation=distance*.0001
+    for angle in (0,-8,8,-16,16):
+        half=math.radians(angle)/2
+        direction=rotate([0,math.sin(half),0,math.cos(half)],local) if angle else local
+        offset=rotate(orientation,direction)
+        clearance=depth_clearance(offset,inverse,intr,samples)
+        if clearance is None:
+            continue
+        forward,depth=clearance
+        if angle==0 and forward<.25*depth and all(math.dist(offset,other)>separation for other in placed):
+            return offset,False
+        scale=min(1.,.24*depth/forward)
+        for factor in (1.,.85,.70):
+            candidate=[component*scale*factor for component in offset]
+            if (forward*scale*factor>=minimum_move
+                    and all(math.dist(candidate,other)>separation for other in placed)):
+                return candidate,True
+    return None,False
+
+
 def plan(frame, depth_grid, count=8, *, distributed=False, layout='surround', level_street=False,
          corridor=False, prague_corner=False, compact=False, skyline_views=False,
          initial_span_scale=1.0):
@@ -52,8 +92,7 @@ def plan(frame, depth_grid, count=8, *, distributed=False, layout='surround', le
         heading=math.atan2(-forward[0],-forward[2])
         level_q=[0,math.sin(heading/2),0,math.cos(heading/2)]
     reliable=[s for s in depth_grid['samples'] if len(s)==3 and all(math.isfinite(v) for v in s) and s[2]>0]
-    samples = [s for s in reliable if len(s) == 3 and all(math.isfinite(v) for v in s)
-               and s[2] > 0 and abs(s[0]-intr['cx']) < width*.18 and abs(s[1]-intr['cy']) < height*.18]
+    samples = [s for s in reliable if abs(s[0]-intr['cx']) < width*.18 and abs(s[1]-intr['cy']) < height*.18]
     if len(samples) < 12:
         raise failure('depth_unreliable', '最初の画像の中央で信頼できる深度が不足しています。追加の世界生成を止めました。')
     # Conservative scale; never invent a metre scale from a single generated image.
@@ -61,6 +100,10 @@ def plan(frame, depth_grid, count=8, *, distributed=False, layout='surround', le
     distance = distances[max(0, len(distances)//10)]
     base = ext['position']
     cameras = []
+    placed=[]
+    adjusted=0
+    orientation=level_q if level_street and layout=='street' else q
+    inverse=[-q[0],-q[1],-q[2],q[3]]
     half_fov=32 if prague_corner else 40
     focal=width/(2*math.tan(math.radians(half_fov)))
     target_intrinsics = {**intr, 'fx':focal, 'fy':focal, 'cx':width/2, 'cy':height/2}
@@ -117,23 +160,18 @@ def plan(frame, depth_grid, count=8, *, distributed=False, layout='surround', le
             local=[distance*radius*math.sin(theta),0,-distance*forward]
         else:
             local = [distance*radius*math.sin(theta), 0, -distance*(forward + radius*math.cos(theta))]
-        offset=rotate(level_q if level_street and layout=='street' else q,local)
-        observed_local=rotate([-q[0],-q[1],-q[2],q[3]],offset)
-        z = -observed_local[2]
-        if z<=0:raise failure('camera_occupied','追加視点が元画像の前方にありません。')
-        u = intr['fx']*observed_local[0]/z + intr['cx']
-        v = intr['cy']-intr['fy']*observed_local[1]/z
-        near = sorted(reliable, key=lambda s: (s[0]-u)**2 + (s[1]-v)**2)[:4]
-        if level_street and layout=='street' and (len(near)<4 or any(
-                abs(s[0]-u)>width*.10 or abs(s[1]-v)>height*.10 for s in near)):
-            raise failure('camera_occupied','地面に沿った移動先の近くに有効な深度がありません。')
-        if any(z >= .25*s[2] for s in near) or not (0 <= u < width and 0 <= v < height):
-            raise failure('camera_occupied', '追加視点の移動先を深度で確認できません。世界の再生成は行わず停止しました。')
+        offset,used_fallback=adjusted_offset(local,orientation,inverse,intr,reliable,distance,placed)
+        if offset is None:
+            raise failure('camera_occupied','追加視点を手前や左右に移しても有効な深度を確認できません。'
+                          '初期画像と深度を保存し、3D再構成の前で停止しました。')
+        placed.append(offset)
+        adjusted+=used_fallback
         # Local yaw, with a slight downward view to cover the walkable ground.
         yaw = [0, -math.sin(theta/2), 0, math.cos(theta/2)]
         pitch = [math.sin(math.radians(elevation)/2), 0, 0, math.cos(math.radians(elevation)/2)]
         cameras.append({'intrinsics': dict(target_intrinsics), 'extrinsics': {
             'position': [base[j]+offset[j] for j in range(3)],
-            'quaternion': normalize(multiply(level_q if level_street and layout=='street' else q,
-                                               multiply(yaw, pitch))), 'coordinateSystem': 'rub'}})
+            'quaternion': normalize(multiply(orientation,multiply(yaw,pitch))), 'coordinateSystem': 'rub'}})
+    if adjusted:
+        print(f'Atlas：深度に合わせて追加視点の移動先を {adjusted}/{count} 台調整しました。',flush=True)
     return cameras

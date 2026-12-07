@@ -634,8 +634,15 @@ def prepare_job(directory, session, progress):
     data = read(directory / 'conversation.json')
     if session['settings'].get('prompt_mode')=='atlas_ready':
         from streetlab.atlas_prompt_input import prepare
+        from streetlab.conversation import PlaceNeedsReview
         progress.note('入力した英文と街の構造、季節・現地時刻と照明の基準地点を確認しています。')
-        source,conditions,request=prepare(directory,session)
+        try:
+            source,conditions,request=prepare(directory,session)
+        except PlaceNeedsReview as exc:
+            progress.phase('location')
+            raise PipelineError('lighting_reference_unresolved','local',
+                '照明の基準地点を確認できませんでした。作成画面の「照明の基準地点」に、'
+                '施設名の代わりに所在する市区町村名を入力してください。') from exc
         progress.update(status='prepared',conditions=conditions,request=request,conversation_dir=str(source))
         return
     if session['settings']['mode'] == 'demo':

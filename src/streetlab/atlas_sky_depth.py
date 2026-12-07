@@ -127,7 +127,7 @@ def gather_context_masks(directory, frames, sources):
             continue
         target = output / masks / f'depth_{index:03d}'
         target.mkdir(parents=True, exist_ok=True)
-        for name in ('sky_mask.png', 'building_mask.png', 'mask.png'):
+        for name in ('sky_mask.png', 'building_mask.png', 'mask.png', 'surface_mask.png'):
             if (prior / name).is_file():
                 shutil.copy2(prior / name, target / name)
         available += 1

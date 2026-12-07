@@ -267,6 +267,12 @@ def scan_positions(position,objects,span):
     origin=Vector(position)
     graph=bpy.context.evaluated_depsgraph_get()
     trees=[(o,BVHTree.FromObject(o,graph)) for o in objects]
+    floor_at_origin=nearest_face(origin,Vector((0,0,-1)),trees)
+    eye=floor_at_origin[0] if floor_at_origin and floor_at_origin[0]>.01 else min(1.6,float(span[2])*.15)
+    # Atlas world units need not be meters. Use camera height as the scale
+    # for whether a near-horizontal ray can reach the distant terrain.
+    radius=12*eye
+    clear_sectors=0
     best=None
     for angle in (0,math.pi/4,math.pi/2,3*math.pi/4):
         direction=Vector((math.cos(angle),math.sin(angle),0))
@@ -274,12 +280,12 @@ def scan_positions(position,objects,span):
         for sign in (1,-1):
             hit=nearest_face(origin,direction*sign,trees)
             distances.append(hit[0] if hit else float(max(span)))
+            clear_sectors+=hit is None or hit[0]>=radius
         score=min(distances)
         if best is None or score>best[0]:
             best=score,direction
     positions=[list(origin)]
-    floor_at_origin=nearest_face(origin,Vector((0,0,-1)),trees)
-    eye=floor_at_origin[0] if floor_at_origin and floor_at_origin[0]>.01 else min(1.6,float(span[2])*.15)
+    survey_horizon=bool(floor_at_origin and floor_at_origin[0]>.01 and clear_sectors>=6)
     for sign in (-1,1):
         direction=best[1]*sign
         barrier=nearest_face(origin,direction,trees)
@@ -301,18 +307,20 @@ def scan_positions(position,objects,span):
             if min(clearance)>float(span[2])*.025 and (ceiling is None or ceiling[0]>eye*.25):
                 positions.append(list(candidate))
                 break
-    return positions
+    return positions,survey_horizon
 
 
 def roof_review_views(scene,output,config,span):
     """Review the actual captured upper surfaces before ground-based sky views."""
+    if config.get('source_up','gltf') != 'gltf':
+        return []
     record=Path(config['source']).parent/'roofs_cameras.json'
-    if not record.is_file() and (record.parent/'atlas_capture_source.json').is_file():
+    if not record.is_file():
         from streetlab.atlas_sky_geometry import atlas_street_evidence
         archive=atlas_street_evidence(config['source'])
         if archive is not None:
             record=archive/'roofs_cameras.json'
-    if config.get('source_up','gltf')!='gltf' or not record.is_file():return []
+    if not record.is_file():return []
     from streetlab.atlas_walk import pose
     rows=json.loads(record.read_text(encoding='utf-8'))['cameras']
     if len(rows) not in (4,8):raise ValueError('屋根の確認カメラは4台または8台必要です。')
@@ -400,9 +408,16 @@ def prepare(output, config):
     links.new(camera_bg.outputs[0], mix.inputs[2])
     links.new(mix.outputs[0], nodes["World Output"].inputs["Surface"])
     views = roof_review_views(scene,output,config,span)
-    positions=scan_positions(position,objects,span) if thorough else [position]
+    positions,survey_horizon=scan_positions(position,objects,span) if thorough else ([position],False)
     for point_index,point in enumerate(positions):
-        for i in range(5):
+        # Survey the ground/sky boundary from each station. Use the original
+        # upward angles from the first station as well, to also cover the cap.
+        directions=[(0,None,'zenith')]
+        if not survey_horizon or point_index==0:
+            directions=[(i,40,'upper_sky') for i in range(4)]+directions
+        if survey_horizon:
+            directions.extend((i,-3,'horizon') for i in range(4))
+        for index,pitch,purpose in directions:
             data = bpy.data.cameras.new(f"view_{len(views):02d}")
             data.type = "PERSP"
             data.lens = 18
@@ -411,20 +426,21 @@ def prepare(output, config):
             camera = bpy.data.objects.new(data.name, data)
             scene.collection.objects.link(camera)
             camera.location = point
-            if i == 4:
+            if pitch is None:
                 direction = Vector((0, 0.001, 1))
             else:
-                azimuth = i * math.pi / 2
-                elevation = math.radians(40)
+                azimuth = index * math.pi / 2
+                elevation = math.radians(pitch)
                 direction = Vector((math.cos(azimuth) * math.cos(elevation), math.sin(azimuth) * math.cos(elevation), math.sin(elevation)))
             camera.rotation_euler = direction.to_track_quat("-Z", "Y").to_euler()
             bpy.context.view_layer.update()
             if not config.get('baseline_only'):
                 render(scene, camera, output, camera.name)
-            views.append({"id": camera.name,"position_index":point_index,"position":point})
+            views.append({"id":camera.name,"position_index":point_index,"position":point,"purpose":purpose})
             print(f"Prepared {camera.name} from position {point_index+1}/{len(positions)}",flush=True)
     save_json(output / "views.json", {"views": views, "camera_position": position,"positions":positions,
               "height_low": float(low[2]), "height_high": float(high[2]),
+              "horizon_survey":survey_horizon,
               "coordinate_system": "Blender world, Z up"})
     bpy.ops.wm.save_as_mainfile(filepath=str(output / "prepared.blend"))
 

@@ -24,7 +24,8 @@ def semantic_regions(sky, margin=2, *, foreground=None):
         foreground=np.asarray(foreground,dtype=bool)
         if foreground.shape!=sky.shape:
             raise ValueError('Sky and foreground masks must use the same pixel grid')
-        negative=foreground&~sky
+        positive &= ~foreground
+        negative=foreground.copy()
     for _ in range(margin):
         for mask in (positive,negative):
             p=np.pad(mask,1,mode='edge')
@@ -38,12 +39,18 @@ def load_sky(folder, view_id, shape):
 
 
 def load_foreground(folder, view_id, shape):
-    """Only a building or ground label is evidence for preserving a surface."""
-    building=_load_mask(folder,view_id,shape,'building_mask.png')
-    ground=_load_mask(folder,view_id,shape,'mask.png')
-    if building is None:
-        return ground
-    return building | ground if ground is not None else building
+    """Use positive surface labels, with missing legacy masks contributing no votes."""
+    foreground=None
+    for name in ('building_mask.png','mask.png','surface_mask.png'):
+        mask=_load_mask(folder,view_id,shape,name)
+        if mask is not None:
+            foreground=mask if foreground is None else foreground | mask
+    return foreground
+
+
+def load_protected_surface(folder, view_id, shape):
+    """Return the water, terrain and overhead surfaces labeled by segmentation."""
+    return _load_mask(folder,view_id,shape,'surface_mask.png')
 
 
 def _load_mask(folder, view_id, shape, name):

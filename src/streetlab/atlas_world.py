@@ -15,7 +15,7 @@ from streetlab.atlas_inputs import (scene_prompt, image_sources, upload_images, 
                                    BRIDGE_CAPTURE_GUIDANCE, STREET_CAPTURE_GUIDANCE, SUPPLEMENTARY_DETAIL_PREFIX)
 from streetlab.paths import ROOT, CODE_DIR
 from streetlab.pipeline_errors import PipelineError
-from streetlab.world_reference import indoor_scene
+from streetlab.world_reference import scene_environment
 
 PROFILES = ('atlas-refined', 'atlas-draft')
 LABELS = {'text': '世界の基準画像を生成', 'pose': 'カメラと深度を推定',
@@ -88,8 +88,7 @@ def request(prompt, profile='atlas-refined', *, images=None):
     # The reviewed Mac prompt remains byte-identical in the manual-input flow.
     _,cfg['capture_layout'] = scene_prompt(prompt.strip(),cfg.get('capture_layout','surround'))
     scene=prompt.split('Photorealistic eye-level view, immersive, as if standing in the street.')[0]
-    if indoor_scene(remove_layout(scene)):
-        cfg.update(prevent_sky_geometry=False, mask_sky_depth=False, skyline_views=False)
+    environment=scene_environment(remove_layout(scene))
     canal_walk = is_canal_walk(scene.partition(SUPPLEMENTARY_DETAIL_PREFIX)[0])
     bridge_walk = BRIDGE_CAPTURE_GUIDANCE in scene
     if (cfg.get('prompt_layout_revision')=='prague-passage-v5' and cfg['capture_layout']=='street'
@@ -111,6 +110,10 @@ def request(prompt, profile='atlas-refined', *, images=None):
             cfg.update(walk_rounds=1, views_per_walk=6,
                        walk_step_fraction=min(cfg['walk_step_fraction'], .08),
                        roof_view_count=min(cfg.get('roof_view_count', 0), 4), initial_span_scale=.65)
+    if environment in {'indoor','underwater','mixed'}:
+        # These views can contain a real surface overhead. Defer ambiguous
+        # positives to the multi-view review of the complete geometry.
+        cfg.update(prevent_sky_geometry=False, mask_sky_depth=False, skyline_views=False)
     if cfg['capture_layout']!='street':
         cfg['roof_view_count']=0
         if cfg.get('walk_strategy')=='frontier-v2' and cfg.get('walk_rounds',0)>1:
@@ -221,6 +224,7 @@ def generate(directory, payload, client, *, read_depth=depth_grid, preview_only=
     cfg, source_prompt = payload['atlas'], payload['world_prompt']['text_prompt']
     prompt=payload.get('capture_prompt',source_prompt)
     compact=cfg.get('capture_revision')=='compact-rgbd-v1'
+    indoor=scene_environment(remove_layout(source_prompt))=='indoor'
     sky_guard = cfg.get('prevent_sky_geometry', False)
     if sky_guard or cfg.get('mask_sky_depth'):
         from streetlab.atlas_sky_depth import prepare as prepare_depth, gather_context_masks, without_sky_samples
@@ -306,6 +310,7 @@ def generate(directory, payload, client, *, read_depth=depth_grid, preview_only=
         if len(accepted_indices)<3:
             write_preview(directory,source_prompt,operation_stages,len(accepted_indices))
             raise failure('view_overlap','奥行きが一致する視点が不足しています。views_preview.html と rgbd_quality.json を保存しました。')
+    walk_limited=False
     if cfg.get('scene_strategy')=='translated-walk-v1':
         from streetlab.atlas_walk import plan_step,select_context,coverage,pose as camera_pose
         batch=views;batch_stage='views';batch_start=len(contexts)
@@ -346,7 +351,8 @@ def generate(directory, payload, client, *, read_depth=depth_grid, preview_only=
                     save(plan_file,planned)
                     break
                 if planned is None:
-                    if compact:
+                    if compact or indoor:
+                        walk_limited=True
                         print('Atlas：奥行きで確認できた範囲で3D化を続けます。',flush=True)
                         break
                     save(directory/'capture_quality.json',{'status':'blocked_before_reconstruction',**coverage(frames)})
@@ -393,6 +399,8 @@ def generate(directory, payload, client, *, read_depth=depth_grid, preview_only=
         frame_sources=[f for i,f in enumerate(frame_sources) if i in accepted_indices]
     from streetlab.atlas_walk import coverage
     capture=coverage(frames)
+    if walk_limited:
+        capture['walk_limited_by_depth']=True
     maximum=512 if payload['model']=='atlas-refined' else 32
     if not 2<=len(frames)<=maximum or capture['distinct_centers']<2:
         raise failure('capture','再構成の入力画像数・カメラ位置が不正です。3D再構成前に停止しました。')
@@ -460,7 +468,8 @@ def mesh_request_body(directory, source_directory, info, *, use_sky_masks):
             if mesh_views['status'] == 'foreground_frusta':
                 print(f'Atlas：空を除いた {len(body["cameras"])} 視点でGLBの面を抽出します。', flush=True)
             elif mesh_views['status'] == 'partial_foreground_frusta':
-                print('Atlas：空を識別できた視点は空を避けてGLB化し、マスクが欠けた視点は元の画角で補います。', flush=True)
+                print(f'Atlas：{mesh_views["checked_frames"]}視点で空を避けてGLB化し、'
+                      f'残り{mesh_views["fallback_frames"]}視点は元の画角で補います。', flush=True)
             elif mesh_views['status'] == 'insufficient_evidence':
                 print('Atlas：空を除く視点の確認が不足しています。元の画角を含めてGLB化します。', flush=True)
             if mesh_views['route_detail_views']:
@@ -495,9 +504,11 @@ def mesh(directory, client, *, upgrade=False):
         masks_available = (info['config'].get('prevent_sky_geometry')
                            and info['config'].get('mesh_anchor_strategy') == 'capture_cameras'
                            and (directory/'sky_depth/capture.json').is_file())
-        revision = 'capture-v3' if masks_available else 'capture-v1'
-        if not valid_glb(exports/(revision+'-'+identity)/'street_textured.glb'):
-            for previous in ('capture-v1', 'capture-v2'):
+        revision = 'capture-v4' if masks_available else 'capture-v1'
+        current_export = exports/(revision+'-'+identity)
+        if not ((current_export/'mesh_request.json').is_file()
+                or valid_glb(current_export/'street_textured.glb')):
+            for previous in ('capture-v3', 'capture-v2', 'capture-v1'):
                 export = exports/(previous+'-'+identity)
                 if (export/'mesh_request.json').is_file() and not valid_glb(export/'street_textured.glb'):
                     revision = previous
@@ -525,7 +536,7 @@ def mesh(directory, client, *, upgrade=False):
         if body.get('splatAsset') != asset_ref(info['splat']):
             raise failure('request_changed', '保存したGLB要求と元のスプラットが一致しません。')
     else:
-        use_sky_masks = bool(info['config'].get('prevent_sky_geometry')) and (not upgrade or revision in {'capture-v2', 'capture-v3'})
+        use_sky_masks = bool(info['config'].get('prevent_sky_geometry')) and (not upgrade or revision == 'capture-v4')
         body = mesh_request_body(directory, source_directory, info, use_sky_masks=use_sky_masks)
     print('Atlas：' + LABELS['mesh'], flush=True)
     response = client.operation(directory, 'mesh', 'splats2Mesh', body)

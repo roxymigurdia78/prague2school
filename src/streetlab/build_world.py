@@ -304,27 +304,45 @@ def show_result(result):
         print('撮影は省略しました。カメラ位置の土台はcamera.jsonに保存しています。',flush=True)
 
 
-def indoor_build(folder, config):
+def build_environment(folder, config):
     from streetlab.atlas_inputs import remove_layout
-    from streetlab.world_reference import indoor_scene
+    from streetlab.world_reference import scene_environment
 
     if config.get('preserve_interior'):
-        return True
+        return 'underwater' if config.get('sky_environment')=='underwater' else 'indoor'
+    existing_source=config.get('existing_source')
+    if existing_source:
+        directory=Path(existing_source).parent
+        for record_path in (directory/'atlas_provenance.json',directory/'world.json'):
+            if not record_path.is_file():
+                continue
+            try:
+                record=read(record_path)
+            except (OSError,ValueError):
+                continue
+            if not isinstance(record,dict):
+                continue
+            prompt=record.get('research_prompt')
+            if record.get('provider')=='atlas' and isinstance(prompt,str) and prompt.strip():
+                return scene_environment(remove_layout(prompt))
+        if directory.name=='world':
+            original=directory.parent/'world_prompt.txt'
+            if original.is_file():
+                return scene_environment(remove_layout(original.read_text(encoding='utf-8-sig')))
     prompt_file=folder/'world_prompt.txt'
-    if config.get('existing_source'):
-        existing_source=Path(config['existing_source'])
-        original_prompt=existing_source.parent.parent/'world_prompt.txt'
-        if existing_source.parent.name=='world' and existing_source.name=='street_textured.glb' and original_prompt.is_file():
-            prompt_file=original_prompt
-    return prompt_file.is_file() and indoor_scene(remove_layout(prompt_file.read_text(encoding='utf-8-sig')))
+    if prompt_file.is_file():
+        return scene_environment(remove_layout(prompt_file.read_text(encoding='utf-8-sig')))
+    return 'unspecified'
 
 
 def refine_existing_build(folder):
     """Repair the saved world's sky and publish a new initial file, preserving originals."""
     from streetlab import sky_residual_loop
     job=read(folder/'build.json')
-    if indoor_build(folder, job['config']):
-        raise ValueError('屋内として準備した世界は天井を保持するため、空の再清掃は対象外です。')
+    environment=build_environment(folder, job['config'])
+    if environment in {'indoor','underwater'}:
+        structure='水面を保持' if environment=='underwater' else '天井を保持'
+        raise ValueError(f'準備時に{structure}する世界のため、空の再清掃は対象外です。')
     source=Path(job['config']['world_dir'])/'street_textured.glb'
     if not valid_local_glb(source) or not (folder/'initialize_request.json').exists():
         raise ValueError('既存のGLB・初期設定が必要です。先に通常のbuild --resumeを実行してください。')
@@ -415,14 +433,18 @@ def execute(folder):
     preparation_started=time.monotonic()
     preparation_wall=time.time()
     world_dir = Path(config['world_dir'])
-    indoor=indoor_build(folder, config)
-    if indoor:
+    environment=build_environment(folder, config)
+    preserve_overhead=environment in {'indoor','underwater'}
+    config['sky_environment']=environment
+    if preserve_overhead:
         config['preserve_interior']=True
         config.setdefault('roads',{})['enabled']=False
         config.setdefault('inventory',{})['enabled']=False
         config['preparation_minutes']=config.get('preparation_minutes') or config.get('sky_minutes') or 20
         if job.get('status') in {'complete','interrupted'}:
             save(job_file,job)
+    elif environment=='mixed':
+        print('屋内外・水面をまたぐ場面: 撮影画像で開いた空を確認し、天井や水面を保護します。',flush=True)
     if config.get('existing_world_only') and not valid_local_glb(world_dir / 'street_textured.glb'):
         raise PipelineError('existing_world_invalid', 'local',
                             '選択したGLBが見つからないか、不完全です。元の世界を選び直してください。')
@@ -611,7 +633,7 @@ def execute(folder):
                           completed_at=preparation_summary['completed_at'])
             save(folder/'preparation_budget.json',budget)
             save(folder/'result.json',result)
-        if checkpoint is None and not indoor:
+        if checkpoint is None and not preserve_overhead:
             checkpoint,_=cleanup_state(source)
         if checkpoint and (checkpoint/'preparation.json').is_file():
             cleanup_record=read(checkpoint/'preparation.json')

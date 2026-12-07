@@ -121,7 +121,10 @@ def capture_context(folder, placement='auto', placement_run=None):
     if period in PERIOD_JA:
         condition += f'（{PERIOD_JA[period]}）'
     if bounded.get('preserve_interior'):
-        condition += '。屋内。床を確認した地点からの固定視点で照明を比較'
+        if bounded.get('sky_environment')=='underwater':
+            condition += '。水中。水底を確認した地点からの固定視点で照明を比較'
+        else:
+            condition += '。屋内。床を確認した地点からの固定視点で照明を比較'
     elif fallback:
         condition+='。準備時間制限により、床を確認した同じ地点の4方向で比較（道路の複数地点による評価は未実施）'
     condition += f'、太陽高度 {sun["solar_position"]["elevation_deg"]:.1f}°'

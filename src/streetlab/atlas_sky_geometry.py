@@ -76,6 +76,19 @@ def atlas_street_evidence(source):
             directory = original.parent
         except (OSError, ValueError, KeyError, TypeError):
             return None
+    # A mesh-only export contains the same splat but has its own GLB bytes.
+    # Verify that relationship before using depth from the original capture.
+    if directory.parent.name == 'mesh_exports':
+        original_directory = directory.parent.parent
+        try:
+            exported = json.loads((directory / 'world.json').read_text(encoding='utf-8'))
+            original = json.loads((original_directory / 'world.json').read_text(encoding='utf-8'))
+            splat = original.get('splat')
+            if not splat or exported.get('splat') != splat:
+                return None
+            directory = original_directory
+        except (OSError, ValueError, AttributeError):
+            return None
     capture = directory / 'sky_depth'
     if not (capture / 'capture.json').is_file() or not (directory / 'world.json').is_file():
         return None
@@ -90,16 +103,20 @@ def atlas_street_evidence(source):
 
 def stage_atlas_capture(source, target, digest):
     """Carry the camera and a checked reference to the original depth archive."""
-    from streetlab.atlas_client import save
+    from streetlab.atlas_client import read, save
     from streetlab.world_reference import reference_camera
 
     source, target = Path(source).resolve(), Path(target).resolve()
     archive = atlas_street_evidence(source)
     if archive is None:
         return
-    original = source if archive == source.parent else archive / 'street_textured.glb'
-    if not original.is_file():
-        return
+    original = source
+    previous = source.parent / 'atlas_capture_source.json'
+    if previous.is_file():
+        try:
+            original = Path(read(previous)['source']).resolve()
+        except (OSError, ValueError, TypeError, KeyError):
+            return
     camera = reference_camera(source)
     if camera is not None:
         save(target.with_suffix('.view.json'), {'schema': 'prague/world-view/v1',

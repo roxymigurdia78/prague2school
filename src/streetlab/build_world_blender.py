@@ -229,7 +229,8 @@ def main(request_file):
     if request.get('capture_plan') and unverified:
         result['viewpoint_method']='Mask2Former road masks + verified 3D road geometry; unverified VLM street exits excluded'
     if bounded.get('preserve_interior'):
-        result['viewpoint_method']='Indoor floor raycast; four horizontal views; original geometry preserved'
+        floor='Underwater floor' if bounded.get('sky_environment')=='underwater' else 'Indoor floor'
+        result['viewpoint_method']=f'{floor} raycast; four horizontal views; original geometry preserved'
     (folder / 'result.json').write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding='utf-8')
     print(json.dumps(result, ensure_ascii=False, indent=2), flush=True)
 
