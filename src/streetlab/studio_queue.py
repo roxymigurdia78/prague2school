@@ -1,4 +1,7 @@
 """Single-PC world catalogue and serial queue for the native research UI."""
+from datetime import datetime, timezone
+import uuid
+
 from streetlab import production_studio as backend
 
 
@@ -140,6 +143,16 @@ class WorldQueue(backend.Studio):
                 raise ValueError('この世界はすでに処理中、待機中、または完成しています。')
             if action == 'prepare' and not any(m['role'] == 'user' for m in state['messages']):
                 raise ValueError('世界の内容を入力してください。')
+            review = data.get('review_settings')
+            changed_settings, review_key = {}, ''
+            if review is not None:
+                if (action != 'generate' or state['status'] != 'prepared' or recovery
+                        or state['settings'].get('existing_source') or not isinstance(review, dict)
+                        or set(review) - {'world_name', 'lighting_model', 'api_key'}):
+                    raise ValueError('設定は新しい世界の内容確認画面から変更してください。')
+                validated, review_key = backend.validate_settings({**state['settings'], **review})
+                changed_settings = {key: validated[key] for key in ('world_name', 'lighting_model')
+                                    if key in review and validated[key] != state['settings'].get(key)}
             if action == 'generate':
                 if state['status'] != 'prepared' and not recovery:
                     raise ValueError('先に内容を確認してください。')
@@ -147,14 +160,20 @@ class WorldQueue(backend.Studio):
                     if data.get('confirm_paid') is not True:
                         raise ValueError('Atlasのクレジット使用を確認してください。')
                     from streetlab.world_api import load_api_key
-                    if not (self.keys.get(identifier) or load_api_key()):
+                    if not (review_key or self.keys.get(identifier) or load_api_key()):
                         raise ValueError('APIキーを入力してください。')
             saved = {key: value for key, value in state.items()
                      if key in {'conditions', 'request', 'conversation_dir','build_dir','phase','error_stage'}}
             if recovery:
                 saved.update(recovery_mode=data['recovery_mode'],build_dir=recovery['build_dir'])
             saved.update(status='queued', queued_action=action, queued_at=backend.now(), mode=state['settings']['mode'])
+            if changed_settings:
+                session = self.session(identifier)
+                session['settings'].update(changed_settings)
+                backend.save(self.directory(identifier) / 'session.json', session)
             backend.save(self.directory(identifier) / 'worker.json', saved)
+            if review_key:
+                self.keys[identifier] = review_key
             dispatch_data={'confirm_paid': data.get('confirm_paid') is True}
             if recovery:dispatch_data['recovery_mode']=data['recovery_mode']
             self.waiting.append((identifier, action, dispatch_data))
@@ -190,6 +209,31 @@ class WorldQueue(backend.Studio):
                 item.update(status='cancelled', error='待機を取り消しました。')
                 backend.save(path, item)
             return super().cancel(identifier)
+
+    def queue_relight(self, identifier, clock):
+        from streetlab.studio_recovery import retime_build
+
+        with self.lock:
+            source = self.state(identifier)
+            recovery = source.get('recovery')
+            if not recovery or source['status'] not in {'ready', 'prepared', 'error', 'interrupted', 'cancelled'}:
+                raise ValueError('時刻を変更できる保存済みの世界を選んでください。')
+            original = self.session(identifier)
+            new_id = str(uuid.uuid4())
+            directory = self.directory(new_id)
+            build = directory / 'build'
+            when = retime_build(build, recovery['build_dir'], clock)
+            suffix = f'（{when["local_datetime"][11:16]}）'
+            settings = original['settings'].copy()
+            title = settings.get('world_name', settings.get('name', '世界'))
+            settings['world_name'] = title[:100-len(suffix)] + suffix
+            conditions = {**(source.get('conditions') or {}), 'time_of_day': when['period'],
+                          'local_datetime': when['local_datetime']}
+            backend.save(directory / 'session.json', {'id': new_id, 'settings': settings,
+                'created_at': datetime.now(timezone.utc).isoformat(), 'messages': original['messages']})
+            backend.save(directory / 'worker.json', {'status': 'prepared', 'build_dir': str(build),
+                'request': {'kind': 'saved_world_relight'}, 'conditions': conditions})
+            return self.enqueue(new_id, 'generate', {'recovery_mode': 'resume'})
 
     def reopen(self, identifier):
         with self.lock:

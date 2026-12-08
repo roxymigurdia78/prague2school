@@ -1,6 +1,7 @@
 """Explicit recovery of saved worlds, without entering world generation."""
 import json
 from pathlib import Path
+import re
 import shutil
 import uuid
 from datetime import datetime
@@ -68,6 +69,40 @@ def restart_build(directory,previous):
     return destination
 
 
+def retime_build(destination, previous, clock):
+    """Start a new lighting result from the same saved world and reference date."""
+    from streetlab.build_world import resolve_scene_time
+
+    clock = clock.strip() if isinstance(clock, str) else ''
+    if re.fullmatch(r'(?:[01][0-9]|2[0-3]):[0-5][0-9]', clock) is None:
+        raise ValueError('現地時刻を 12:00 のように入力してください。')
+    previous = Path(previous).resolve()
+    config = read(previous / 'build.json')['config'].copy()
+    source = Path(config['world_dir']).resolve() / 'street_textured.glb'
+    if not valid_glb(source):
+        raise ValueError('保存済みの世界が見つかりません。')
+    location_file = previous / 'location.json'
+    prompt_file = previous / 'world_prompt.txt'
+    if not location_file.is_file() or not prompt_file.is_file():
+        raise ValueError('元の世界の地点またはプロンプトの記録が見つかりません。')
+    location = read(location_file)['location']
+    saved_time = previous / 'time_selection.json'
+    if saved_time.is_file():
+        config['date'] = datetime.fromisoformat(read(saved_time)['local_datetime']).date().isoformat()
+    config.update(world_dir=str(source.parent), existing_world_only=True, datetime_override=True,
+                  time=clock, fold=None)
+
+    # Resolve the date and solar time locally. Weather and atmosphere are obtained
+    # for the new time by the normal build, so no old measurements are copied.
+    resolve_scene_time(config, location, destination)
+    shutil.copy2(location_file, destination / location_file.name)
+    shutil.copy2(prompt_file, destination / prompt_file.name)
+    time_record = read(destination / 'time_selection.json')
+    save(destination / 'build.json', {'schema': 'streetlab/world-build/v1', 'status': 'created', 'config': config})
+    save(destination / 'relight.json', {'source_build': str(previous), 'local_datetime': time_record['local_datetime']})
+    return time_record
+
+
 def run(directory,session,progress):
     from streetlab import production_studio as backend
     mode=progress.value['recovery_mode']
@@ -76,8 +111,13 @@ def run(directory,session,progress):
     if mode=='restart':
         build=restart_build(directory,build)
         progress.note('保存済みの世界をコピーし、準備と照明ループを最初から実行します。前の結果は残しています。')
-    else:progress.note('完了済みの準備と、保存済みの照明ループから続きを実行します。')
     job=read(build/'build.json')
+    if mode == 'resume':
+        if job['status'] == 'created' and (build / 'relight.json').is_file():
+            when = read(build / 'relight.json')['local_datetime']
+            progress.note(f'生成済みの世界を使い、現地時刻 {when[11:16]} の光と空を準備します。')
+        else:
+            progress.note('完了済みの準備と、保存済みの照明ループから続きを実行します。')
     if not valid_glb(Path(job['config']['world_dir'])/'street_textured.glb'):
         raise ValueError('保存済みの世界を確認できません。世界の再生成は行いません。')
     job['config']['existing_world_only']=True

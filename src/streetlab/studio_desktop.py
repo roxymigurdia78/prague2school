@@ -763,6 +763,7 @@ class Desktop:
         self.button(self.body,'途中から再開（おすすめ）',lambda:self.start_recovery('resume'),True)
         ttk.Label(self.body,text=recovery['restart_text'],wraplength=920).pack(anchor='w',pady=(25,8))
         self.button(self.body,'準備・ループをやり直す',lambda:self.start_recovery('restart'))
+        self.button(self.body, '時刻を変えて照明ループ', self.relight_page)
         ttk.Label(self.body,text='HPCと照明APIによる処理は実行します。やり直しでは、前の結果を残して別の保存先を作ります。',
                   wraplength=920,style='Muted.TLabel').pack(anchor='w',pady=20)
         self.button(self.body,'一覧へ',self.catalogue)
@@ -770,6 +771,24 @@ class Desktop:
     def start_recovery(self,mode):
         identifier=self.current['id']
         self.submit(lambda:self.studio.enqueue(identifier,'generate',{'recovery_mode':mode}))
+
+    def relight_page(self):
+        self.page('relight', '時刻を変えて照明ループ',
+                  '生成済みの世界を使い、指定した時刻の照明結果を別の世界として保存します。')
+        ttk.Label(self.body, text='現地時刻（HH:MM）').pack(anchor='w')
+        entry = ttk.Entry(self.body, width=12)
+        entry.insert(0, '12:00')
+        entry.pack(anchor='w', pady=(6, 20))
+        entry.focus_set()
+        entry.selection_range(0, 'end')
+        identifier = self.current['id']
+
+        def start():
+            clock = entry.get()
+            self.submit(lambda: self.studio.queue_relight(identifier, clock), self.created)
+
+        self.button(self.body, '照明ループを開始', start, True)
+        self.button(self.body, '戻る', self.render)
 
     def voice_page(self):
         from streetlab.desktop_voice import devices
@@ -1266,6 +1285,8 @@ class Desktop:
                       style='Muted.TLabel', wraplength=920).pack(anchor='w', pady=10)
         if self.current['settings']['mode'] == 'demo':
             ttk.Label(self.body, text='動作確認用の固定の街です。会話の希望は街に反映していません。', style='Muted.TLabel').pack(anchor='w', pady=12)
+        if self.current.get('recovery'):
+            self.button(self.body, '時刻を変えて照明ループ', self.relight_page)
         self.viewer = None
         if self.current.get('evaluation_dir'):
             folder = self.current['evaluation_dir']

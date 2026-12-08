@@ -633,7 +633,13 @@ def execute(folder):
                           completed_at=preparation_summary['completed_at'])
             save(folder/'preparation_budget.json',budget)
             save(folder/'result.json',result)
-        if checkpoint is None and not preserve_overhead:
+        reused_preparation = (preparation_summary or {}).get('reused_from_build')
+        if reused_preparation:
+            previous_cleanup = read(Path(reused_preparation) / 'result.json').get('cleanup_summary')
+            if previous_cleanup:
+                result['cleanup_summary'] = previous_cleanup
+                save(folder/'result.json', result)
+        elif checkpoint is None and not preserve_overhead:
             checkpoint,_=cleanup_state(source)
         if checkpoint and (checkpoint/'preparation.json').is_file():
             cleanup_record=read(checkpoint/'preparation.json')

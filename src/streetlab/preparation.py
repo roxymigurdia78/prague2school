@@ -29,6 +29,50 @@ def complete_sky_files(prepared):
     return all((prepared/name).is_file() and (prepared/name).stat().st_size>0 for name in REQUIRED_SKY_FILES)
 
 
+def relight_preparation(folder, source, config):
+    """Reuse the geometry and cameras that were actually used for the original lighting."""
+    from streetlab.capture_plan import load_views
+
+    relight = read(folder / 'relight.json', {})
+    if (not config.get('existing_world_only') or not relight.get('source_build')
+            or config.get('inventory', {}).get('enabled')):
+        return None
+    previous = Path(relight['source_build']).resolve()
+    try:
+        original = read(previous / 'build.json', {})['config']
+        if (Path(original['world_dir']).resolve() / source.name != source
+                or original.get('sky_environment', config.get('sky_environment')) != config.get('sky_environment')):
+            return None
+        result = read(previous / 'result.json', {})
+        previous_summary = result.get('preparation_summary') or {}
+        if not result.get('initial_scene_verified_after_reload') or previous_summary.get('sky_baseline_only'):
+            return None
+        request = read(previous / 'initialize_request.json', {})
+        prepared = Path(request['prepared_dir']).resolve()
+        if (Path(request['output']).resolve() != previous or not complete_sky_files(prepared)
+                or Path(result['dark_glb']).resolve() != prepared / 'street_relight.glb'):
+            return None
+        cleanup = read(previous / 'preparation/cleanup_response.json', {})
+        expected = cleanup.get('source_sha256') or original.get('existing_source_sha256')
+        if expected:
+            from streetlab.sky_checkpoint import source_hash
+            if source_hash(source) != expected:
+                return None
+        road_plan = None
+        if result.get('capture_plan'):
+            road_plan = Path(result['capture_plan']).resolve()
+            if (road_plan != Path(request['capture_plan']).resolve()
+                    or Path(request['capture_source']).resolve() != prepared / 'street_clean.blend'):
+                return None
+            load_views(road_plan)
+        summary = dict(previous_summary,
+                       reused_from_build=str(previous), fallback_capture=road_plan is None,
+                       sky_geometry_checkpoint=str(prepared))
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return prepared, road_plan, summary
+
+
 def snapshot(prepared,root,*,source_sha256=None,comparison_images_complete=False):
     """Atomically publish a copy so killing a later Blender cannot corrupt it."""
     prepared,root=Path(prepared),Path(root)
@@ -138,6 +182,16 @@ def run(folder,source,config,stage,started_at=None,prior_seconds=0,resume_from=N
     budget_file=folder/'preparation_budget.json'
     save(budget_file,budget)
     print(f'準備全体の時間上限: {minutes:g} 分',flush=True)
+    saved = relight_preparation(folder, source, config)
+    if saved is not None:
+        prepared, road_plan, summary = saved
+        print('時刻変更: 元の清掃済み形状と撮影条件を再利用します。', flush=True)
+        elapsed = time.monotonic() - start
+        summary.update(limit_minutes=minutes, elapsed_seconds=elapsed, bounded=True)
+        save(folder / 'preparation_summary.json', summary)
+        budget.update(status='complete', elapsed_seconds=elapsed)
+        save(budget_file, budget)
+        return None, prepared, None, road_plan, summary
     limited=budget['limited_steps']
     def limit_step(name):
         limited.append(name)
