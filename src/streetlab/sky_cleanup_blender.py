@@ -13,7 +13,7 @@ from mathutils.bvhtree import BVHTree
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from streetlab.sky_cleanup import connected_sky, filter_sky_points, fill_small_holes, mesh_components, close_sky_mask, refine_cut_boundary
-from streetlab.sky_cleanup import polygon_sky_mask, cleanup_fingerprint, CLEANUP_ALGORITHM
+from streetlab.sky_cleanup import polygon_sky_mask, cleanup_fingerprint, sky_selection_mode, CLEANUP_ALGORITHM, SKY_SURVEY_REVISION
 from streetlab.sky_semantics import allowed as allowed_protection, load_foreground, load_sky, semantic_regions
 
 _TRANSFORMS={}
@@ -264,50 +264,45 @@ class RegionViews(list):
 
 
 def scan_positions(position,objects,span):
-    origin=Vector(position)
-    graph=bpy.context.evaluated_depsgraph_get()
-    trees=[(o,BVHTree.FromObject(o,graph)) for o in objects]
-    floor_at_origin=nearest_face(origin,Vector((0,0,-1)),trees)
-    eye=floor_at_origin[0] if floor_at_origin and floor_at_origin[0]>.01 else min(1.6,float(span[2])*.15)
-    # Atlas world units need not be meters. Use camera height as the scale
-    # for whether a near-horizontal ray can reach the distant terrain.
-    radius=12*eye
-    clear_sectors=0
-    best=None
-    for angle in (0,math.pi/4,math.pi/2,3*math.pi/4):
-        direction=Vector((math.cos(angle),math.sin(angle),0))
-        distances=[]
-        for sign in (1,-1):
-            hit=nearest_face(origin,direction*sign,trees)
-            distances.append(hit[0] if hit else float(max(span)))
-            clear_sectors+=hit is None or hit[0]>=radius
-        score=min(distances)
-        if best is None or score>best[0]:
-            best=score,direction
-    positions=[list(origin)]
-    survey_horizon=bool(floor_at_origin and floor_at_origin[0]>.01 and clear_sectors>=6)
-    for sign in (-1,1):
-        direction=best[1]*sign
-        barrier=nearest_face(origin,direction,trees)
-        for fraction in (.30,.18,.10,.06):
-            step=float(span[2])*fraction
-            if barrier is not None and barrier[0]<=step:
+    """Spread cameras across usable ground without following a walkable route."""
+    _TRANSFORMS.clear()
+    origin = Vector(position)
+    graph = bpy.context.evaluated_depsgraph_get()
+    trees = [(obj, BVHTree.FromObject(obj, graph)) for obj in objects]
+    down, up = Vector((0, 0, -1)), Vector((0, 0, 1))
+    origin_floor = nearest_face(origin, down, trees)
+    eye = origin_floor[0] if origin_floor and origin_floor[0] > .01 else max(.05, min(1.6, float(span[2]) * .15))
+    # Scene units vary by Atlas output. Limit the survey by both its horizontal
+    # extent and the camera's height above the supporting surface.
+    radius = min(float(max(span[:2])) * .35, 20 * eye)
+    directions = [Vector((math.cos(i * math.pi / 8), math.sin(i * math.pi / 8), 0)) for i in range(16)]
+    candidates = []
+    for fraction in (.08, .18, .35, .60, .85, 1):
+        for direction in directions:
+            candidate = origin + direction * (radius * fraction)
+            floor = nearest_face(candidate, down, trees)
+            if floor is None or not .01 < floor[0] < eye * 2.5:
                 continue
-            candidate=origin+direction*step
-            floor=nearest_face(candidate,Vector((0,0,-1)),trees)
-            if floor is None or not .01<floor[0]<eye*2.5:
+            obj, index = floor[1:]
+            normal = (obj.matrix_world.inverted().transposed().to_3x3() @ obj.data.polygons[index].normal).normalized()
+            if abs(normal.z) < .55:
                 continue
-            candidate.z=candidate.z-floor[0]+eye
-            clearance=[]
-            for i in range(8):
-                angle=i*math.pi/4
-                hit=nearest_face(candidate,Vector((math.cos(angle),math.sin(angle),0)),trees)
-                clearance.append(hit[0] if hit else float(max(span)))
-            ceiling=nearest_face(candidate,Vector((0,0,1)),trees)
-            if min(clearance)>float(span[2])*.025 and (ceiling is None or ceiling[0]>eye*.25):
-                positions.append(list(candidate))
-                break
-    return positions,survey_horizon
+            candidate.z += eye - floor[0]
+            ceiling = nearest_face(candidate, up, trees)
+            if ceiling and ceiling[0] < eye * .3:
+                continue
+            clearance = [nearest_face(candidate, direction, trees) for direction in directions[::2]]
+            if not any(hit and hit[0] < eye * .45 for hit in clearance):
+                candidates.append(candidate)
+
+    positions = [origin]
+    while candidates and len(positions) < 5:
+        distances = [min((point.xy - used.xy).length for used in positions) for point in candidates]
+        index = max(range(len(candidates)), key=distances.__getitem__)
+        if distances[index] < eye * 1.25:
+            break
+        positions.append(candidates.pop(index))
+    return [list(point) for point in positions]
 
 
 def roof_review_views(scene,output,config,span):
@@ -408,19 +403,18 @@ def prepare(output, config):
     links.new(camera_bg.outputs[0], mix.inputs[2])
     links.new(mix.outputs[0], nodes["World Output"].inputs["Surface"])
     views = roof_review_views(scene,output,config,span)
-    positions,survey_horizon=scan_positions(position,objects,span) if thorough else ([position],False)
+    positions = scan_positions(position, objects, span) if thorough else [position]
+    if thorough:
+        print(f'空の確認: 地上 {len(positions)} 箇所から上向きと横方向を撮影します。', flush=True)
     for point_index,point in enumerate(positions):
-        # Survey the ground/sky boundary from each station. Use the original
-        # upward angles from the first station as well, to also cover the cap.
-        directions=[(0,None,'zenith')]
-        if not survey_horizon or point_index==0:
-            directions=[(i,40,'upper_sky') for i in range(4)]+directions
-        if survey_horizon:
+        # Keep the sky cap and near-horizon bands visible from every station.
+        directions=[(i,40,'upper_sky') for i in range(4)]+[(0,None,'zenith')]
+        if thorough:
             directions.extend((i,-3,'horizon') for i in range(4))
         for index,pitch,purpose in directions:
             data = bpy.data.cameras.new(f"view_{len(views):02d}")
             data.type = "PERSP"
-            data.lens = 18
+            data.lens = 16 if purpose == 'horizon' else 18
             data.clip_start = 0.01
             data.clip_end = float(max(span) * 20)
             camera = bpy.data.objects.new(data.name, data)
@@ -440,7 +434,8 @@ def prepare(output, config):
             print(f"Prepared {camera.name} from position {point_index+1}/{len(positions)}",flush=True)
     save_json(output / "views.json", {"views": views, "camera_position": position,"positions":positions,
               "height_low": float(low[2]), "height_high": float(high[2]),
-              "horizon_survey":survey_horizon,
+              "horizon_survey":thorough,
+              "survey_revision": SKY_SURVEY_REVISION if thorough else None,
               "coordinate_system": "Blender world, Z up"})
     bpy.ops.wm.save_as_mainfile(filepath=str(output / "prepared.blend"))
 
@@ -562,15 +557,21 @@ def apply(output, config):
     sampler = Sampler()
     depsgraph = bpy.context.evaluated_depsgraph_get()
     trees = [(o, BVHTree.FromObject(o, depsgraph)) for o in objects]
-    rendered = []
-    for view in analysis["views"]:
+    def read_view(view, *, pixels=False):
         image = bpy.data.images.load(str(output / (view["id"] + ".png")), check_existing=False)
-        width,height=image.size
-        pixels=np.empty(width*height*4,dtype=np.float32)
-        image.pixels.foreach_get(pixels)
-        rendered.append(pixels.reshape(height,width,4)[::-1,:,:3].copy())
-        bpy.data.images.remove(image)
-    filtered_points=filter_sky_points(rendered,analysis["views"])
+        try:
+            width, height = image.size
+            if not pixels:
+                return height, width
+            rgba = np.empty(width * height * 4, dtype=np.float32)
+            image.pixels.foreach_get(rgba)
+            return rgba.reshape(height, width, 4)[::-1, :, :3]
+        finally:
+            bpy.data.images.remove(image)
+
+    labeled_views = [view for view in analysis['views'] if view['points']]
+    filtered_points = {v['id']: [] for v in analysis['views']}
+    filtered_points.update(filter_sky_points((read_view(view, pixels=True) for view in labeled_views), labeled_views))
     save_json(output / "filtered_points.json",filtered_points)
     palette, seeds = [], []
     height_gate = config["min_z"] if config["min_z"] is not None else views["height_low"] + config["upper_fraction"] * (views["height_high"] - views["height_low"])
@@ -613,7 +614,8 @@ def apply(output, config):
             palette.append(color.tolist())
             seeds.append({"view": view["id"], "xy": [x, y], "z": float(world_location.z), "rgb": color.tolist()})
     save_json(output / "sky_samples.json", {"minimum_z": height_gate, "seeds": seeds})
-    semantic_masks=[load_sky(output,v['id'],rgb.shape[:2]) for v,rgb in zip(analysis['views'],rendered)]
+    shapes = [read_view(view) for view in analysis['views']]
+    semantic_masks = [load_sky(output, view['id'], shape) for view, shape in zip(analysis['views'], shapes)]
     semantic_mode=all(mask is not None for mask in semantic_masks)
     if not any(filtered_points.values()) and not semantic_mode:
         raise ValueError("上側の空に対応する点を取得できませんでした。viewsとanalysisを確認してください。")
@@ -627,17 +629,18 @@ def apply(output, config):
     protection_path=output/'sky_protection_review.json'
     protection=json.loads(protection_path.read_text(encoding='utf-8')) if protection_path.exists() else {'views':[]}
     protected_polygons={v['id']:v.get('protected_polygons',[]) for v in protection['views']}
-    for view, rgb, semantic in zip(analysis["views"],rendered,semantic_masks):
-        height,width=rgb.shape[:2]
-        mask = fill_small_holes(connected_sky(rgb, filtered_points[view["id"]], tolerance=config.get("region_tolerance",.14), adaptive=True))
-        # A roofline can enclose a whole upper facade in the sky mask. Only
-        # bridge tiny holes; a six-percent image hole can be a real building.
-        context = fill_small_holes(close_sky_mask(mask,radius=2),maximum=min(2000,int(width*height*.002)))
+    for view, (height, width), semantic in zip(analysis['views'], shapes, semantic_masks):
         if semantic_mode:
             foreground=load_foreground(output,view['id'],semantic.shape)
             # Keep legacy caches conservative when this evidence was not saved.
             context,negative=semantic_regions(semantic,foreground=foreground)
             region_views.negative_masks[view['id']]=negative
+        else:
+            rgb = read_view(view, pixels=True)
+            mask = fill_small_holes(connected_sky(rgb, filtered_points[view['id']],
+                                                  tolerance=config.get('region_tolerance', .14), adaptive=True))
+            # A roofline can enclose a whole upper facade; only bridge tiny holes.
+            context = fill_small_holes(close_sky_mask(mask, radius=2), maximum=min(2000, int(width * height * .002)))
         protected=(polygon_sky_mask(context.shape,protected_polygons.get(view['id'],[]))
             & (~semantic if semantic_mode else allowed_protection(output,view['id'],context.shape)))
         context &= ~protected
@@ -655,7 +658,8 @@ def apply(output, config):
         projection = np.asarray(camera.calc_matrix_camera(depsgraph, x=width, y=height)) @ np.asarray(camera.matrix_world.inverted())
         region_views.append((camera, projection, context))
         region_views.contexts[camera.name]=context
-    selected, total, cleaned, sky_objects = 0, 0, [], []
+    expanded_masks, visible_upper_masks = [], []
+    cleaned, sky_objects = [], []
     floater_details=[]
     revealed_layers=[]
     visibility_converged=True
@@ -682,18 +686,21 @@ def apply(output, config):
             print('Archived Atlas free-space evidence unavailable:',type(exc).__name__,flush=True)
     for obj in objects:
         mesh = obj.data
-        face_ids = np.arange(len(mesh.polygons))
         indices = np.asarray([tuple(p.vertices) for p in mesh.polygons])
         world_xyz = coordinates(obj)
         z = world_xyz[indices, 2]
         # Semantic sky can sag below the roof-height gate. Delete it only with
         # two visible sky votes and no visible foreground vote, including the
         # overhead views that protect roofs, walls and the street.
+        upper = np.min(z, axis=1) >= height_gate
         eligible=(np.ones(len(indices),dtype=bool) if semantic_mode and config.get('min_z') is None
-                  else np.min(z,axis=1)>=height_gate)
+                  else upper.copy())
         visibility_options={'minimum_positive_views':2,'reject_negative':True} if semantic_mode else {}
         mask=visible_sky_faces(obj,indices,world_xyz,eligible,
                                region_views,trees,allow_surrounded=False,**visibility_options)
+        # Keep the directly observed upper faces separate from the search into
+        # newly exposed layers and the archive-based candidate additions.
+        visible_upper_masks.append(mask & upper)
         if observations:
             overhead=select_overhead(world_xyz,indices,height_gate,views["height_high"]-views["height_low"],
                                      observations)
@@ -769,7 +776,33 @@ def apply(output, config):
             obj,indices,world_xyz,mask,region_views,trees,height_gate,views["height_high"]-views["height_low"])
         mask|=extra
         floater_details.extend(details)
+        expanded_masks.append(mask)
+
+    total = sum(len(mask) for mask in expanded_masks)
+    expanded = sum(int(mask.sum()) for mask in expanded_masks)
+    visible_upper = sum(int(mask.sum()) for mask in visible_upper_masks)
+    mode = sky_selection_mode(total, expanded, visible_upper, semantic=semantic_mode)
+    if mode == 'rejected':
+        save_json(output / 'apply_rejection.json', {'total_faces': total,
+                  'expanded_faces': expanded, 'visible_upper_faces': visible_upper})
+        raise ValueError(f'空の除去を中止: 拡張候補 {expanded:,} / {total:,} 面、上側の直接確認 {visible_upper:,} 面。')
+    masks = expanded_masks
+    selected = expanded
+    if mode == 'visible_upper':
+        masks = visible_upper_masks
+        selected = visible_upper
+        visibility_converged = False
+        floater_details, revealed_layers, atlas_fragment_rounds = [], [], []
+        overhead_faces = roof_extension_faces = reference_sky_faces = 0
+        archived_sky_report = {'views':0,'removed_faces':0}
+        print(f'空の候補が {expanded:,} / {total:,} 面に広がったため、'
+              f'複数視点で確認できた上側の {selected:,} 面で続行します。', flush=True)
+
+    for obj, mask in zip(objects, masks):
+        mesh = obj.data
         if thorough:
+            world_xyz = coordinates(obj)
+            indices = np.asarray([tuple(p.vertices) for p in mesh.polygons])
             new_xyz,adjustment=refine_cut_boundary(world_xyz,indices,mask,height_gate,
                 maximum_move=(views["height_high"]-views["height_low"])*.0015,
                 preserve_geometry=semantic_mode or any(mask.any() for mask in region_views.protected.values()))
@@ -778,8 +811,6 @@ def apply(output, config):
             mesh.vertices.foreach_set("co",local_xyz.astype(np.float32).ravel())
             mesh.update()
             boundary_adjustments.append({"object":obj.name,**adjustment})
-        total += len(mask)
-        selected += int(mask.sum())
         obj["sky_candidate_faces"] = int(mask.sum())
         attribute_name = "_sky_cleanup_selected"
         if mesh.attributes.get(attribute_name):
@@ -812,14 +843,13 @@ def apply(output, config):
             sky.visible_shadow = False
         cleaned.append(obj)
         sky_objects.append(sky)
-    if (selected == 0 and not semantic_mode) or selected >= total * 0.6:
-        raise ValueError("除去候補が0面、または全体の60%以上です。高さ・色の条件とVLMの判定を確認してください。")
     bpy.ops.object.select_all(action="DESELECT")
     for obj in cleaned:
         obj.select_set(True)
     bpy.ops.export_scene.gltf(filepath=str(output / "street_without_sky.glb"), export_format="GLB", use_selection=True, export_animations=False)
     bpy.ops.wm.save_as_mainfile(filepath=str(output / "sky_review.blend"))
     report={"selected_faces": selected, "total_faces": total,
+        "selection_mode":mode,"expanded_candidate_faces":expanded,"visible_upper_candidate_faces":visible_upper,
         "cleanup_algorithm":CLEANUP_ALGORITHM,
         "cleanup_fingerprint":cleanup_fingerprint(config,analysis,protection),
         "kept_faces":sum(len(o.data.polygons) for o in cleaned),

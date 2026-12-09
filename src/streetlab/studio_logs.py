@@ -1,5 +1,6 @@
 """Read-only live progress viewer. Never starts, resumes or stops a worker."""
 import json
+import os
 from pathlib import Path
 import re
 import time
@@ -8,6 +9,8 @@ from streetlab.paths import ROOT
 
 
 FIXED = {
+    '条件の整理が完了したため、自動で世界の生成に進みます。',
+    '準備をスキップしました。保存済みの形状で光と空の初期設定へ進みます。',
     '同じ世界の保存済み照明判定・撮影画像を引き継いで再開します。',
     '照明探索は周回の途中で終了しました。画像判定は保存済みで、初期設定の世界を表示します。',
     '保存済みの空の残骸分析を形式確認して再利用します。',
@@ -53,7 +56,9 @@ PATTERNS = [re.compile(pattern) for pattern in (
     r'最後の小片を確認: \d+ 視点',
     r'空の線・面の再確認: 除去 \d+/(?:\d+|制限なし)回',
     r'空の処理時間上限: [\d.]+ 分',
+    r'空の確認: 地上 [1-5] 箇所から上向きと横方向を撮影します。',
     r'準備全体の時間上限: [\d.]+ 分',
+    r'(?:準備|照明ループ)を再開: 消化済み [\d.]+ 分、残り上限 [\d.]+ 分',
     r'準備の時間配分: 空の処理 [\d.]+ 分、窓・街灯と道のために確保 [\d.]+ 分',
     r'空の細部確認: 時間切れになった周回から保存済みの小片判定を使って再開します。',
     r'空の線・面の確認を中断: 指定時間の上限に到達（細部未確認） （残骸の確認が必要）',
@@ -349,6 +354,40 @@ def latest_session():
     return max(candidates, key=lambda item: item[:2])[2] if candidates else None
 
 
+def log_file(directory, state):
+    build = Path(state.get('build_dir') or directory / 'build').resolve()
+    stage = state.get('error_stage') or state.get('phase')
+    if stage in {'initializing', 'initializing_and_rendering', 'initializing_scene'}:
+        candidates = [build / 'initialize.log']
+    elif state.get('error_code') == 'preparation_base_failed':
+        candidates = [build / 'preparation/base.log']
+    elif stage in {'roads', 'road_recognition_and_camera_planning'}:
+        candidates = (build / 'roads').glob('**/project_road.log')
+    elif state.get('error_code') == 'lighting_render_failed' and state.get('search_dir'):
+        search = Path(state['search_dir']).resolve()
+        candidates = search.glob('**/blender.log') if search.is_relative_to(build) else []
+    else:
+        candidates = []
+    latest = max((path for path in candidates if path.is_file()),
+                 key=lambda path: path.stat().st_mtime, default=None)
+    return latest or directory / 'pipeline.log'
+
+
+def log_text(info, state):
+    lines = []
+    if state.get('error'):
+        lines.append(state['error'])
+    if state.get('error_code') and not any(state['error_code'] in line for line in lines):
+        lines.append('エラー番号：' + state['error_code'])
+    for frame in state.get('error_origin_frames') or []:
+        lines.append(f"{frame['file']}:{frame['line']} ({frame['function']})")
+    if info['records']:
+        if lines:
+            lines.extend(('', '── 処理ログ ──'))
+        lines.extend(info['records'])
+    return '\n'.join(lines) or '処理の記録を待っています。'
+
+
 class LogWindow:
     def __init__(self, window, directory=None):
         import tkinter as tk
@@ -356,6 +395,7 @@ class LogWindow:
         self.window = window
         self.directory = Path(directory) if directory else latest_session()
         self.last_text = None
+        self.state = {}
         window.title('prague — 処理ログ')
         window.geometry('1040x720')
         window.configure(bg='#000000')
@@ -371,7 +411,33 @@ class LogWindow:
         self.text.configure(yscrollcommand=scrollbar.set)
         scrollbar.pack(side='right', fill='y')
         self.text.pack(side='left', fill='both', expand=True)
+        actions = tk.Frame(window, bg='#000000')
+        actions.pack(fill='x', padx=20, pady=(0, 16))
+        ttk.Button(actions, text='表示内容をコピー', command=self.copy).pack(side='left')
+        self.raw_button = ttk.Button(actions, text='ログファイルを開く', command=self.open_log)
+        self.raw_button.pack(side='left', padx=10)
+        self.window.protocol('WM_DELETE_WINDOW', self.close)
         self.refresh()
+
+    def copy(self):
+        if self.last_text:
+            self.window.clipboard_clear()
+            self.window.clipboard_append(self.last_text)
+
+    def open_log(self):
+        if self.directory:
+            try:
+                path = log_file(self.directory, self.state)
+                if path.is_file():
+                    os.startfile(str(path))
+                    return
+            except OSError:
+                pass
+        self.status.configure(text='ログファイルを開けませんでした。')
+
+    def close(self):
+        self.window.after_cancel(self.refresh_job)
+        self.window.destroy()
 
     def refresh(self):
         from streetlab.production_studio import BUILD_PHASES, LABELS
@@ -380,6 +446,7 @@ class LogWindow:
                 self.directory = latest_session()
             if self.directory:
                 state = read_json(self.directory / 'worker.json')
+                self.state = state
                 build_file = Path(state.get('build_dir') or self.directory) / 'build.json'
                 if state.get('status') in {'generating', 'preparing'} and build_file.is_file():
                     stage = BUILD_PHASES.get(read_json(build_file).get('status'))
@@ -392,11 +459,10 @@ class LogWindow:
                 status = info['cleanup_summary']
                 if modified:
                     status += '\n最新の処理記録：' + time.strftime('%H:%M:%S', time.localtime(modified)) + f'（{age}秒前）'
-                status += '\n工程の切り替え・画像の保存時に更新します。ログが増えない間も処理が続く場合があります。'
+                if state.get('status') in {'generating', 'preparing'}:
+                    status += '\n工程の切り替え・画像の保存時に更新します。'
                 self.status.configure(text=status.strip())
-                content = '\n'.join(info['records']) or '処理の記録を待っています。'
-                if state.get('error_code'):
-                    content += '\nエラー番号：' + state['error_code']
+                content = log_text(info, state)
             else:
                 content = '実行記録がまだありません。'
             if content != self.last_text:
@@ -410,7 +476,7 @@ class LogWindow:
                 self.last_text = content
         except (OSError, ValueError, KeyError):
             self.status.configure(text='記録を更新中です。次の読み込みで再確認します。')
-        self.window.after(1000, self.refresh)
+        self.refresh_job = self.window.after(1000, self.refresh)
 
 
 def main():

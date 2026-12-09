@@ -16,7 +16,7 @@ _ACTIVE = ContextVar('sky_cleanup_budget', default=None)
 
 def expired():
     value = _ACTIVE.get()
-    return value is not None and time.monotonic() >= value['deadline']
+    return value is not None and time.monotonic() >= value()
 
 
 def checkpoint():
@@ -28,7 +28,7 @@ def request_timeout(maximum=180):
     """Bound individual requests to the remaining shared preparation allowance."""
     checkpoint()
     value=_ACTIVE.get()
-    return maximum if value is None else max(.01,min(maximum,value['deadline']-time.monotonic()))
+    return maximum if value is None else max(.01,min(maximum,value()-time.monotonic()))
 
 
 @contextmanager
@@ -44,9 +44,9 @@ def reserve_tail(fraction=.45, maximum_seconds=1200):
         return
     if not 0<fraction<1 or maximum_seconds<=0:
         raise ValueError('Invalid residual inspection reserve')
-    available=max(0,outer['deadline']-time.monotonic())
+    available=max(0,outer()-time.monotonic())
     reserved=min(maximum_seconds,available*fraction)
-    token=_ACTIVE.set({'deadline':outer['deadline']-reserved})
+    token=_ACTIVE.set(lambda: outer()-reserved)
     print(f'空の残骸確認用に {reserved/60:.1f} 分を確保します。',flush=True)
     try:
         yield
@@ -55,7 +55,7 @@ def reserve_tail(fraction=.45, maximum_seconds=1200):
 
 
 @contextmanager
-def limit(minutes, record=None):
+def limit(minutes, record=None, *, deadline=None):
     if minutes is None:
         yield
         return
@@ -65,7 +65,7 @@ def limit(minutes, record=None):
     wall = time.time()
     state = {'schema': 'streetlab/sky-time-budget/v1', 'limit_minutes': minutes,
              'started_at': wall, 'deadline_at': wall + minutes * 60, 'status': 'active'}
-    token = _ACTIVE.set({'deadline': start + minutes * 60})
+    token = _ACTIVE.set(deadline or (lambda: start + minutes * 60))
     if record:
         save(record, state)
     print(f'空の処理時間上限: {minutes:g} 分', flush=True)

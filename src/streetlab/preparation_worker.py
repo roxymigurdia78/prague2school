@@ -2,6 +2,7 @@
 import json
 from pathlib import Path
 import sys
+import time
 import traceback
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
@@ -23,21 +24,27 @@ def main(request_file):
             original_digest=source_hash(source)
             checkpoint,prepared=cleanup_state(source)
             from streetlab.cleanup_cache import refresh_atlas_checkpoint
-            from streetlab.sky_cleanup import DEFAULT_MODEL
+            from streetlab.sky_cleanup import DEFAULT_MODEL, SKY_SURVEY_REVISION
             refreshed=refresh_atlas_checkpoint(source,checkpoint,DEFAULT_MODEL)
             if refreshed!=checkpoint:
                 checkpoint,prepared=refreshed,None
             if checkpoint is None and not request.get('fresh_preparation'):
                 from streetlab.cleanup_cache import reuse_analysis
                 from streetlab.sky_cleanup import ROOT,DEFAULT_MODEL
-                checkpoint=reuse_analysis(source,ROOT/'outputs/sky_cleanup',DEFAULT_MODEL)
+                checkpoint = reuse_analysis(source, ROOT / 'outputs/sky_cleanup', DEFAULT_MODEL,
+                                            survey_revision=SKY_SURVEY_REVISION)
             if not cleanup_complete(checkpoint,prepared):
                 args=[str(source),'--snapshot-root',request['snapshot_root']]
                 if checkpoint:args+=['--continue-dir',str(checkpoint)]
                 seconds=request['seconds']
                 # Leave time to persist the current checkpoint before the parent
                 # stops the worker. Long runs do not need a percentage-sized gap.
-                with sky_budget.limit((seconds-min(90,seconds*.05))/60):
+                soft_seconds = seconds - min(90, seconds * .05)
+                deadline = None
+                if request.get('deadline_file'):
+                    from streetlab.work_clock import watched_number
+                    deadline = watched_number(Path(request['deadline_file']), 'deadline', time.monotonic() + soft_seconds)
+                with sky_budget.limit(soft_seconds / 60, deadline=deadline):
                     if base_cleanup_complete(checkpoint,prepared):
                         from streetlab import sky_residual_loop
                         print('蓋の除去結果を再利用し、未完了の空の線・面の確認から再開します。',flush=True)

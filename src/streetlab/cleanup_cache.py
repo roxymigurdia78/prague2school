@@ -10,7 +10,7 @@ from streetlab.cleanup_convergence import save
 from streetlab.sky_checkpoint import source_hash
 
 
-def reuse_analysis(source, root, model):
+def reuse_analysis(source, root, model, *, survey_revision=None):
     """Clone a cache, never change another build's preparation or status files."""
     source,root=Path(source).resolve(),Path(root).resolve()
     digest=source_hash(source)
@@ -23,7 +23,9 @@ def reuse_analysis(source, root, model):
             job=json.loads(job_file.read_text(encoding='utf-8'))
             if job.get('sha256')!=digest or job.get('source_up','gltf')!='gltf':continue
             folder=job_file.parent
-            views=json.loads((folder/'views.json').read_text(encoding='utf-8'))['views']
+            manifest=json.loads((folder/'views.json').read_text(encoding='utf-8'))
+            if survey_revision is not None and manifest.get('survey_revision') != survey_revision:continue
+            views=manifest['views']
             if needs_roof_views and not any(v.get('purpose')=='roof_protection' for v in views):continue
             ids=[v['id'] for v in views]
             if not ids or any(not re.fullmatch(r'[A-Za-z0-9_-]+',name) for name in ids):continue

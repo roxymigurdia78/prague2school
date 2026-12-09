@@ -167,6 +167,7 @@ def write_creation_record(target, build, final_blend, session):
         'preparation_fallback_capture':preparation_summary.get('fallback_capture'),
         'preparation_inventory_missing':preparation_summary.get('inventory_missing'),
         'preparation_sky_baseline_only':preparation_summary.get('sky_baseline_only'),
+        'manual_preparation_skip':preparation_summary.get('manual_preparation_skip',False),
         'road_vlm_unverified_views':[value for value in preparation_summary.get('road_vlm_unverified_views',[])
                                      if isinstance(value,str) and re.fullmatch(r'round_\d+/v\d+',value)],
         'artificial_lighting_skipped':bool(run.get('preparation_caveats',{}).get('artificial_lighting_skipped')),

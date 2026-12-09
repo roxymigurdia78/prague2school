@@ -124,12 +124,18 @@ def ensure(folder, *, positive_only=False):
         return
     from streetlab.sky_cleanup import filter_sky_points
     analysis=json.loads((folder/'analysis.json').read_text(encoding='utf-8'))['views']
-    pictures=[np.asarray(Image.open(folder/(v['id']+'.png')).convert('RGB'),dtype=np.float32)/255 for v in analysis]
-    seeds=filter_sky_points(pictures,analysis)
-    for view,rgb in zip(analysis,pictures):
+
+    def read_rgb(view):
+        with Image.open(folder / (view['id'] + '.png')) as image:
+            return np.asarray(image.convert('RGB'), dtype=np.float32) / 255
+
+    labels = [view for view in analysis if view['points']]
+    seeds = filter_sky_points((read_rgb(view) for view in labels), labels)
+    for view in analysis:
+        rgb = read_rgb(view)
         mask_dir=masks/view['id']
         semantic=np.asarray(Image.open(mask_dir/'sky_mask.png').convert('L'))>127
-        confirmed=confirmed_sky(rgb,seeds[view['id']],semantic)
+        confirmed=confirmed_sky(rgb,seeds.get(view['id'], []),semantic)
         Image.fromarray(confirmed.astype(np.uint8)*255).save(mask_dir/'confirmed_sky_v2.png')
 
 

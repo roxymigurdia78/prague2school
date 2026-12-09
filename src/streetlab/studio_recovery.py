@@ -7,6 +7,7 @@ import uuid
 from datetime import datetime
 
 from streetlab.atlas_client import read,save,valid_glb
+from streetlab.paths import ROOT
 
 
 def build_directory(directory,state):
@@ -15,8 +16,44 @@ def build_directory(directory,state):
     if state.get('conversation_dir'):
         handoff=Path(state['conversation_dir'])/'build_handoff.json'
         if handoff.is_file():candidates.append(Path(read(handoff)['build_dir']))
+    if not candidates and state.get('status') == 'cancelled':
+        candidates.extend(path.parent for path in sorted((directory / 'restarts').glob('*/build.json'), reverse=True))
     candidates.append(Path(directory)/'build')
-    return next((p.resolve() for p in candidates if (p/'build.json').is_file()),None)
+    for path in candidates:
+        if (path / 'build.json').is_file():
+            return path.resolve()
+
+    # Older cancellation replaced the worker record. Recover only a build that
+    # explicitly references this session's own conversation file.
+    original = directory / 'conversation.json'
+    if state.get('status') == 'cancelled' and original.is_file():
+        for job in sorted((ROOT / 'outputs/builds').glob('*/build.json'), reverse=True):
+            try:
+                source = read(job)['config'].get('conversation_source')
+                if source and Path(source).resolve() == original.resolve():
+                    return job.parent.resolve()
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+    return None
+
+
+def prior_attempt(directory, state):
+    """Keep previous timestamps before the queue replaces the worker record."""
+    if state.get('queued_action') and 'resume_timing' in state:
+        return state['resume_timing']
+    from streetlab.work_clock import seconds
+
+    stopped = seconds(state.get('stopped_at'))
+    if not stopped and state.get('status') == 'error':
+        stopped = seconds(state.get('updated_at'))
+    worker = directory / 'worker.json'
+    if not stopped and state.get('status') == 'cancelled' and worker.is_file():
+        stopped = worker.stat().st_mtime
+    log = directory / 'pipeline.log'
+    if not stopped and log.is_file():
+        stopped = log.stat().st_mtime
+    return {**{key: state[key] for key in ('phase', 'phase_started_at', 'search_dir') if key in state},
+            'stopped_at': stopped}
 
 
 def describe(directory,state):

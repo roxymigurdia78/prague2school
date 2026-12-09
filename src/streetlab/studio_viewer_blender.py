@@ -101,6 +101,67 @@ def prepare_desktop(light=False, eevee=False):
             'openxr_requested': False}
 
 
+QUEST_TOUCH = '/interaction_profiles/oculus/touch_controller'
+LEFT_HAND = '/user/hand/left'
+LEFT_QUEST_ACTIONS = (
+    ('turn_left', '/input/thumbstick/x', 'NEGATIVE', 'TURNLEFT'),
+    ('turn_right', '/input/thumbstick/x', 'POSITIVE', 'TURNRIGHT'),
+    ('raise_view', '/input/y/click', 'ANY', 'UP'),
+    ('lower_view', '/input/x/click', 'ANY', 'DOWN'),
+)
+
+
+def left_quest_actionmaps(actionmaps):
+    """Adapt Blender's Touch controls while retaining its other XR profiles."""
+    configs = dict(actionmaps)
+    default = configs['blender_default']
+    reserved = {component for _, component, _, _ in LEFT_QUEST_ACTIONS}
+    items = []
+    for name, action, properties, content in default['items']:
+        paths = action['user_paths']
+        bindings = []
+        for binding_name, binding in content['bindings']:
+            components = binding['component_paths']
+            if (binding['profile'] == QUEST_TOUCH and LEFT_HAND in paths
+                    and components[paths.index(LEFT_HAND)] in reserved):
+                # Keep the right-hand half of a shared binding, such as A for reset.
+                remaining = [(path, component) for path, component in zip(paths, components)
+                             if path != LEFT_HAND]
+                if remaining:
+                    other_paths, other_components = map(list, zip(*remaining))
+                    items.append(('prague_right_' + name, {**action, 'user_paths': other_paths},
+                                  properties, {'bindings': [(binding_name,
+                                      {**binding, 'component_paths': other_components})]}))
+            else:
+                bindings.append((binding_name, binding))
+        if bindings:
+            items.append((name, action, properties, {**content, 'bindings': bindings}))
+
+    # Reuse the native modal flight operator so pressing a button or moving the
+    # stick starts motion and releasing it stops motion without a Python timer.
+    flight = next(action for name, action, _, _ in items if name == 'fly_forward')
+    for name, component, axis, mode in LEFT_QUEST_ACTIONS:
+        props = [('mode', mode), ('alt_mode', mode)]
+        if axis != 'ANY':
+            props.append(('snap_turn_threshold', .7))
+        binding = {'profile': QUEST_TOUCH, 'component_paths': [component],
+                   'threshold': '.5', 'axis_region': axis}
+        items.append(('prague_left_' + name, flight, {'op_properties': props},
+                      {'bindings': [('oculus', binding)]}))
+    configs['blender_default'] = {**default, 'items': items}
+    return list(configs.items())
+
+
+def load_left_quest_actionmaps(_context):
+    from viewport_vr_preview import action_map_io
+    from viewport_vr_preview.configs import default
+
+    state = bpy.context.window_manager.xr_session_state
+    action_map_io.actionconfig_init_from_data(
+        state, left_quest_actionmaps(default.actionconfig_data), default.actionconfig_version)
+    print('prague VR controls: left stick move and turn, Y up, X down', flush=True)
+
+
 def configure_xr_view(light=False):
     """Use the same presentation and navigation for production and blinded trials."""
     settings = bpy.context.window_manager.xr_session_settings
@@ -123,6 +184,12 @@ def configure_xr_view(light=False):
     settings.fly_speed = 1.2
     bpy.context.scene.vr_actions_enable = True
     bpy.context.scene.vr_actions_use_gamepad = False
+    from viewport_vr_preview.action_map import vr_create_actions
+
+    # The add-on registers the runtime actions from these maps at session start.
+    handlers = bpy.app.handlers.xr_session_start_pre
+    if load_left_quest_actionmaps not in handlers:
+        handlers.insert(handlers.index(vr_create_actions), load_left_quest_actionmaps)
 
 
 def initialize():

@@ -18,6 +18,7 @@ BG, PANEL, TEXT, MUTED, ACCENT = '#000000', '#151515', '#eeeeee', '#999999', '#d
 SEASONS = dict(spring='春', summer='夏', autumn='秋', winter='冬')
 TIMES = dict(dawn='明け方', early_morning='早朝', morning='朝', noon='昼',
              afternoon='午後', evening='夕方', night='夜', midnight='深夜')
+LOG_STATUSES = {'error', 'interrupted', 'needs_review'}
 
 
 def duration(seconds):
@@ -101,6 +102,7 @@ class Desktop:
         self.notice_label = ttk.Label(window, textvariable=self.notice, foreground='#e5bb9d', wraplength=950,
                                       padding=(35, 10))
         self.notice_label.pack(fill='x', side='bottom')
+        self.error_log_button = ttk.Button(window, text='エラーログを見る', command=self.show_current_error_log)
         self.welcome()
         window.after(250, self.tick)
 
@@ -109,6 +111,7 @@ class Desktop:
             self.stop_voice()
             self.voice_finish_requested = False
         self.screen = name
+        self.error_log_button.pack_forget()
         if name in {'welcome', 'menu', 'review'}:
             self.header.pack_forget()
         else:
@@ -162,6 +165,8 @@ class Desktop:
                    style='Link.TButton').pack(side='left',padx=10)
         ttk.Button(shortcuts,text='A/B評価',command=self.evaluation_setup,
                    style='Link.TButton').pack(side='left',padx=10)
+        ttk.Button(shortcuts, text='待ち行列', command=self.queue_page,
+                   style='Link.TButton').pack(side='left', padx=10)
 
     def evaluation_setup(self, folder=None, *, origin=None):
         self.evaluation_origin = origin
@@ -446,6 +451,8 @@ class Desktop:
         if self.demo:
             ttk.Label(content, text='動作確認用（外部APIは呼びません）', style='Muted.TLabel').pack(anchor='w')
         self.create_button = self.button(self.body, '次へ', self.create, True)
+        self.auto_create_button = self.auto_queue_button(self.body, lambda: self.create(auto=True))
+        self.auto_create_button.pack_forget()
         self.button(self.body, '戻る', self.menu)
         self.fields['world_name'].focus_set()
         self.update_model_picker()
@@ -457,8 +464,10 @@ class Desktop:
         if prompt:
             self.prompt_frame.pack(fill='both',expand=True,pady=(0,12))
             self.reveal_atlas_options()
+            self.auto_create_button.pack(after=self.create_button, anchor='w', pady=4)
         else:
             self.prompt_frame.pack_forget()
+            self.auto_create_button.pack_forget()
         self.create_button.configure(text='内容を確認する' if prompt else '次へ')
 
     def reveal_atlas_options(self):
@@ -595,6 +604,8 @@ class Desktop:
         valid = combo.get() in options and not self.model_loading
         button = self.existing_start if existing else self.create_button
         button.configure(state='normal' if valid else 'disabled')
+        if not existing and hasattr(self, 'auto_create_button'):
+            self.auto_create_button.configure(state='normal' if valid else 'disabled')
         self.model_refresh.configure(state='disabled' if self.model_loading else 'normal')
         if self.model_loading:
             message = '利用できる評価モデルを確認しています…'
@@ -636,9 +647,16 @@ class Desktop:
         ttk.Label(self.body, text=Path(settings['existing_source']).name, wraplength=900).pack(anchor='w', pady=15)
         ttk.Label(self.body, text=f"準備全体：上限 {settings.get('sky_minutes', 20):g} 分　照明：{settings['minutes']:g} 分　評価モデル：{settings['lighting_model']}").pack(anchor='w', pady=15)
         self.button(self.body, '自動処理を再開', lambda: self.start('generate'), True)
+        self.button(self.body, '時間の上限を変更', self.edit_time_limits)
         self.button(self.body, '別の世界を選ぶ', self.existing_setup)
 
-    def create(self):
+    def auto_queue_button(self, parent, command):
+        text = '確認なしで待ち行列に追加'
+        if not self.demo:
+            text += '（Atlasクレジット使用）'
+        return self.button(parent, text, command)
+
+    def create(self, *, auto=False):
         data = {key: field.get() for key, field in self.fields.items()}
         method = self.input_method.get()
         model = self.model.get().strip()
@@ -676,9 +694,7 @@ class Desktop:
         def operation():
             state=self.studio.create(data)
             if method=='prompt':
-                # Read settings and prepare a request only. Generation still
-                # requires the existing explicit create click on the review.
-                state=self.studio.enqueue(state['id'],'prepare')
+                state=self.studio.enqueue(state['id'], 'auto' if auto else 'prepare', {'confirm_paid': auto})
             return state
         self.submit(operation, self.created)
 
@@ -726,6 +742,18 @@ class Desktop:
             self.conversation()
         if state.get('error'):
             self.notice.set(state['error'])
+        if state['status'] in LOG_STATUSES:
+            self.error_log_button.pack(side='bottom', anchor='w', padx=35, pady=4)
+
+    def show_current_error_log(self):
+        if self.current:
+            self.show_error_log(self.current['id'])
+
+    def show_error_log(self, identifier):
+        from streetlab.studio_logs import LogWindow
+        window = tk.Toplevel(self.window)
+        window.transient(self.window)
+        LogWindow(window, self.studio.directory(identifier))
 
     def conversation(self):
         if self.current['settings'].get('existing_source'):
@@ -750,6 +778,7 @@ class Desktop:
         row.pack(fill='x')
         self.button(row, '送信（Ctrl + Enter）', self.send, True).pack(side='left')
         self.button(row, '条件を確認する  →', lambda: self.start('prepare')).pack(side='right')
+        self.auto_queue_button(self.body, self.queue_conversation)
         self.button(self.body, '一覧へ', self.catalogue)
         self.button(self.body, '文章をまとめて入力', self.direct)
         self.input.focus_set()
@@ -761,8 +790,11 @@ class Desktop:
                   wraplength=920,style='Muted.TLabel').pack(anchor='w',pady=14)
         ttk.Label(self.body,text=recovery['resume_text'],wraplength=920).pack(anchor='w',pady=(20,8))
         self.button(self.body,'途中から再開（おすすめ）',lambda:self.start_recovery('resume'),True)
+        self.button(self.body, '時間の上限を変更', self.edit_time_limits)
         ttk.Label(self.body,text=recovery['restart_text'],wraplength=920).pack(anchor='w',pady=(25,8))
         self.button(self.body,'準備・ループをやり直す',lambda:self.start_recovery('restart'))
+        if self.current.get('can_skip_preparation'):
+            self.button(self.body, '準備をスキップして照明へ', self.skip_preparation)
         self.button(self.body, '時刻を変えて照明ループ', self.relight_page)
         ttk.Label(self.body,text='HPCと照明APIによる処理は実行します。やり直しでは、前の結果を残して別の保存先を作ります。',
                   wraplength=920,style='Muted.TLabel').pack(anchor='w',pady=20)
@@ -771,6 +803,61 @@ class Desktop:
     def start_recovery(self,mode):
         identifier=self.current['id']
         self.submit(lambda:self.studio.enqueue(identifier,'generate',{'recovery_mode':mode}))
+
+    def skip_preparation(self):
+        identifier = self.current['id']
+        self.submit(lambda: self.studio.skip_preparation(identifier))
+
+    def edit_time_limits(self):
+        identifier = self.current['id']
+        settings = self.current['settings']
+        dialog = tk.Toplevel(self.window)
+        dialog.title('時間の上限を変更')
+        dialog.transient(self.window)
+        dialog.configure(bg=BG)
+        dialog.resizable(False, False)
+        form = ttk.Frame(dialog, padding=20)
+        form.pack(fill='both', expand=True)
+        ttk.Label(form, text='合計の上限を分で入力してください。実行済みの時間は引き継ぎます。',
+                  style='Muted.TLabel').grid(row=0, column=0, columnspan=2, sticky='w', pady=(0, 12))
+        entries = []
+        for index, (label, value) in enumerate((
+                ('準備全体（分）', settings.get('preparation_minutes', settings.get('sky_minutes', 20))),
+                ('照明ループ（分）', settings['minutes'])), start=1):
+            ttk.Label(form, text=label).grid(row=index, column=0, sticky='w', pady=4)
+            entry = ttk.Entry(form, width=12)
+            entry.insert(0, f'{value:g}')
+            entry.grid(row=index, column=1, sticky='w', padx=(12, 0), pady=4)
+            entries.append(entry)
+        error = tk.StringVar(dialog)
+        ttk.Label(form, textvariable=error, wraplength=430).grid(row=3, column=0, columnspan=2, sticky='w', pady=4)
+
+        def apply(_event=None):
+            try:
+                state = self.studio.set_time_limits(identifier, entries[0].get(), entries[1].get())
+            except ValueError as exc:
+                error.set(str(exc))
+                return
+            except OSError:
+                error.set('時間の上限を保存できませんでした。')
+                return
+            dialog.destroy()
+            if self.current and self.current['id'] == identifier:
+                changed = self.current['status'] != state['status']
+                self.current = state
+                if changed or self.screen == 'review':
+                    self.render()
+                elif self.screen == 'progress':
+                    self.update_progress()
+            self.notice.set('時間の上限を更新しました。')
+
+        ttk.Button(form, text='適用', style='Accent.TButton', command=apply).grid(row=4, column=0, sticky='w')
+        ttk.Button(form, text='閉じる', command=dialog.destroy).grid(row=4, column=1, sticky='w')
+        dialog.bind('<Return>', apply)
+        dialog.bind('<Escape>', lambda _event: dialog.destroy())
+        dialog.grab_set()
+        entries[0].focus_set()
+        entries[0].selection_range(0, 'end')
 
     def relight_page(self):
         self.page('relight', '時刻を変えて照明ループ',
@@ -822,6 +909,7 @@ class Desktop:
         self.voice_stop_button = self.button(buttons, '会話を停止', self.stop_voice)
         self.voice_stop_button.pack(side='left')
         self.button(self.body, '内容を確認する', self.finish_voice)
+        self.auto_queue_button(self.body, lambda: self.finish_voice('auto'))
         self.button(self.body, '一覧へ', self.catalogue)
         self.voice_buttons()
 
@@ -869,21 +957,21 @@ class Desktop:
             if self.screen == 'voice':
                 self.voice_status.configure(text='会話を停止し、最後の文字記録を受け取っています…')
 
-    def finish_voice(self):
+    def finish_voice(self, action='prepare'):
         if self.pending:
             return
         if self.live_voice and self.live_voice.running:
-            self.voice_finish_requested = True
+            self.voice_finish_requested = action
             self.stop_voice()
         else:
             self.update_voice()
-            self.prepare_voice()
+            self.prepare_voice(action)
 
-    def prepare_voice(self):
+    def prepare_voice(self, action='prepare'):
         if not any(m['role'] == 'user' and m['content'].strip() for m in self.current['messages']):
             self.notice.set('会話を開始して、どんな世界に行きたいか話してください。')
             return
-        self.start('prepare')
+        self.start(action)
 
     def update_voice(self):
         live = self.live_voice
@@ -925,9 +1013,10 @@ class Desktop:
                 self.close()
                 return
             if self.voice_finish_requested:
+                action = self.voice_finish_requested
                 self.voice_finish_requested = False
                 if not self.voice_error and closed['finalized'] and self.screen == 'voice':
-                    self.prepare_voice()
+                    self.prepare_voice(action)
         self.voice_buttons()
 
     def direct(self):
@@ -937,6 +1026,7 @@ class Desktop:
         if previous:
             self.input.insert('1.0', previous[-1])
         self.button(self.body, '内容を確認する', self.prepare_direct, True)
+        self.auto_queue_button(self.body, lambda: self.prepare_direct(auto=True))
         self.button(self.body, '一覧へ', self.catalogue)
 
     def add_street_geometry(self,widget):
@@ -996,9 +1086,10 @@ class Desktop:
         if previous:self.input.insert('1.0',previous[-1])
         if direct and not self.demo:self.button(self.body,'AIで世界の説明を具体化',lambda:self.refine_street_prompt(self.input))
         self.button(self.body,'内容を確認する',self.prepare_direct,True)
+        self.auto_queue_button(self.body, lambda: self.prepare_direct(auto=True))
         self.button(self.body,'一覧へ',self.catalogue)
 
-    def prepare_direct(self):
+    def prepare_direct(self, *, auto=False):
         identifier, text = self.current['id'], self.input.get('1.0', 'end').strip()
         direct=self.current['settings'].get('prompt_mode')=='atlas_ready'
         try:values=self.atlas_prompt_conditions() if direct else None
@@ -1006,7 +1097,7 @@ class Desktop:
         def operation():
             if direct:self.studio.input(identifier,text,values)
             else:self.studio.input(identifier, text)
-            return self.studio.enqueue(identifier, 'prepare')
+            return self.studio.enqueue(identifier, 'auto' if auto else 'prepare', {'confirm_paid': auto})
         self.submit(operation)
 
     def send(self):
@@ -1017,6 +1108,17 @@ class Desktop:
             identifier = self.current['id']
             self.submit(lambda: self.studio.chat(identifier, text))
 
+    def queue_conversation(self):
+        identifier = self.current['id']
+        text = self.input.get('1.0', 'end').strip()
+
+        def operation():
+            if text:
+                self.studio.input(identifier, text)
+            return self.studio.enqueue(identifier, 'auto', {'confirm_paid': True})
+
+        self.submit(operation)
+
     def start(self, action):
         if self.current['settings'].get('existing_source'):
             identifier = self.current['id']
@@ -1026,7 +1128,7 @@ class Desktop:
             self.submit(resume_existing)
             return
         # The explicit create click follows the review and credit-use notice.
-        data = {'confirm_paid': True} if action == 'generate' else {}
+        data = {'confirm_paid': True} if action in {'generate', 'auto'} else {}
         if action == 'generate' and self.screen == 'review':
             review = {name: field.get().strip() for name, field in self.review_fields.items()}
             edited = {name: value for name, value in review.items()
@@ -1152,7 +1254,10 @@ class Desktop:
         self.queue_label = ttk.Label(self.body, font=('Yu Gothic UI', 18))
         self.queue_label.pack(anchor='w', pady=30)
         self.update_queue()
+        self.button(self.body, '時間の上限を変更', self.edit_time_limits)
         self.button(self.body, '一覧へ', self.catalogue)
+        self.button(self.body, '待ち行列', self.queue_page)
+        self.button(self.body, '続けて別の世界を登録', self.setup)
         self.button(self.body, '待機を取り消す', lambda: self.submit(lambda: self.studio.cancel(self.current['id'])))
 
     def update_queue(self):
@@ -1184,11 +1289,18 @@ class Desktop:
         buttons = ttk.Frame(self.body)
         buttons.pack(fill='x')
         self.button(buttons, '処理を停止', lambda: self.submit(lambda: self.studio.cancel(self.current['id']))).pack(side='left', padx=(0, 12))
+        self.skip_button = self.button(buttons, '準備をスキップして照明へ', self.skip_preparation)
+        self.skip_button.pack(side='left', padx=(0, 12))
+        self.button(buttons, '時間の上限を変更', self.edit_time_limits).pack(side='left', padx=(0, 12))
+        self.button(buttons, '待ち行列', self.queue_page).pack(side='left', padx=(0, 12))
         self.button(buttons, '一覧へ', self.catalogue).pack(side='left')
         self.update_progress()
 
     def update_progress(self):
         state = self.current
+        settings = state['settings']
+        preparation_minutes = settings.get('preparation_minutes', settings.get('sky_minutes', 20))
+        self.skip_button.configure(state='normal' if state.get('can_skip_preparation') else 'disabled')
         # Read detailed logs directly so existing workers need no restart.
         from streetlab import studio_logs
         try:
@@ -1218,19 +1330,27 @@ class Desktop:
         }.get(state.get('phase'), '工程が進むと、下のログに記録します。')
         if state.get('phase')=='extracting' and state['settings'].get('prompt_mode')=='atlas_ready':
             note='入力した英文を保存し、季節・現地時刻と照明の基準地点を確認しています。'
+        note += f"\n時間の上限　準備 {preparation_minutes:g} 分 ／ 照明 {settings['minutes']:g} 分"
         if state.get('worker_running'):
             note += '\nPC側の処理プロセスは実行中です。'
+        if state.get('preparation_skip_requested'):
+            note += '\n準備のスキップを受け付けました。保存できる形状を使って照明へ進みます。'
         cleanup = details['cleanup_summary'] or state.get('cleanup_detail')
         if cleanup:
             note += '\n' + cleanup
         if state.get('phase') in {'cleanup','inventory','roads','initializing'} and state.get('build_dir'):
-            budget_file = Path(state['build_dir']) / 'preparation_budget.json'
+            build = Path(state['build_dir'])
+            budget_file = build / 'preparation_budget.json'
             if not budget_file.is_file():budget_file=Path(state['build_dir'])/'sky_budget.json'
             try:
                 budget = backend.read(budget_file) if budget_file.is_file() else {}
                 if budget.get('status') == 'active':
-                    remaining = max(0, budget['deadline_at'] - backend.now())
-                    note += ('\n準備全体の時間上限まで：' + duration(remaining) if remaining else
+                    from streetlab.work_clock import remaining
+                    clock_path = build / 'preparation_clock.json'
+                    clock = backend.read(clock_path) if clock_path.is_file() else {}
+                    left = (remaining(clock, preparation_minutes * 60, backend.now()) if clock else
+                            max(0, budget['deadline_at'] - backend.now()))
+                    note += ('\n準備全体の時間上限まで：' + duration(left) if left else
                              '\n準備の時間上限に達しました。完了済みの結果で保存・初期撮影へ進みます。')
                 elif budget.get('status')=='time_limit':
                     note+='\n準備の追加確認を終了しました。完了済みの結果を使い、保存・初期撮影へ進みます。'
@@ -1279,6 +1399,9 @@ class Desktop:
                         lambda:self.submit(lambda:self.studio.reopen(self.current['id'])))
         if self.current.get('preparation_time_limited'):
             ttk.Label(self.body, text='準備は指定時間に応じて追加確認を省略しました。内容は制作記録に保存しています。',
+                      style='Muted.TLabel', wraplength=920).pack(anchor='w', pady=10)
+        if self.current.get('manual_preparation_skip'):
+            ttk.Label(self.body, text='準備をスキップしたため、空や道に未確認の部分があります。',
                       style='Muted.TLabel', wraplength=920).pack(anchor='w', pady=10)
         if self.current.get('sky_time_limited') and self.current.get('sky_verified') is not True:
             ttk.Label(self.body, text='空の処理は指定時間で終了しました。細部未確認の部分があります。',
@@ -1385,10 +1508,14 @@ class Desktop:
         self.viewer.configure(text=viewer.get('message') or ('Blenderを起動しています…' if viewer.get('status') == 'starting' else
                               '表示ウィンドウを閉じました。もう一度開けます。' if viewer.get('status') == 'closed' else ''))
 
-    def catalogue(self):
+    def queue_page(self):
+        self.catalogue(only_queue=True)
+
+    def catalogue(self, *, only_queue=False):
         self.current = None
         self.summary.configure(text='')
-        self.page('catalogue', '世界の一覧')
+        self.only_queue = only_queue
+        self.page('catalogue', '待ち行列' if only_queue else '世界の一覧')
         self.world_rows = {}
         self.table = ttk.Treeview(self.body, columns=('world', 'status', 'model', 'phase'), show='headings', selectmode='browse')
         for key, label, width in [('world', '世界の名前', 250), ('status', '状態', 300),
@@ -1399,12 +1526,33 @@ class Desktop:
         self.table.bind('<<TreeviewSelect>>', lambda _event: self.selection_changed())
         self.table.bind('<Double-1>', lambda _event: self.open_selected())
         self.list_enter = self.button(self.body, '入る', self.enter_selected, True)
-        self.list_open = self.button(self.body, '内容を開く', self.open_selected)
+        if only_queue:
+            self.list_enter.pack_forget()
+        actions = ttk.Frame(self.body)
+        actions.pack(fill='x')
+        self.list_open = self.button(actions, '内容を開く', self.open_selected)
+        self.list_open.pack(side='left', padx=(0, 10))
+        self.list_log = self.button(actions, 'エラーログを見る', self.show_selected_error_log)
+        self.list_log.pack(side='left', padx=(0, 10))
+        if only_queue:
+            self.list_skip = self.button(self.body, '選んだ世界の準備をスキップ', self.skip_selected_preparation)
+            self.list_cancel = self.button(self.body, '選んだ待機を取り消す', self.cancel_selected_waiting)
+            self.button(self.body, '別の世界を登録', self.setup)
+        self.button(self.body, '世界の一覧' if only_queue else '待ち行列', self.catalogue if only_queue else self.queue_page)
         self.button(self.body, '戻る', self.menu)
         self.refresh_catalogue()
 
     def refresh_catalogue(self):
         rows = self.studio.catalogue()
+        if getattr(self, 'only_queue', False):
+            running = [row for row in rows if row['status'] in backend.BUSY]
+            waiting = sorted((row for row in rows if row['status'] == 'queued'),
+                             key=lambda row: row.get('queue_position') or 0)
+            finished = sorted((row for row in rows if row['status'] in
+                               {'ready', 'interrupted', 'cancelled', 'error', 'needs_review'}
+                               and (row.get('queue_action') or row.get('queued_action')) in {'auto', 'generate'}),
+                              key=lambda row: row.get('queued_at') or 0, reverse=True)
+            rows = running + waiting + finished
         self.world_rows = {row['id']: row for row in rows}
         for identifier in self.table.get_children():
             if identifier not in self.world_rows:
@@ -1412,7 +1560,7 @@ class Desktop:
         labels = {'chat': '入力中', 'preparing': '内容確認中', 'prepared': '生成前（内容確認）',
                   'generating': '生成中', 'ready': '完成', 'interrupted': '中断', 'cancelled': '停止',
                   'error': 'エラー', 'needs_review': '入力の追加が必要'}
-        for row in rows:
+        for index, row in enumerate(rows):
             settings = row['settings']
             status = labels.get(row['status'], row['status'])
             if row['status'] == 'queued':
@@ -1424,6 +1572,8 @@ class Desktop:
                       backend.LABELS.get(row.get('phase'), '準備中') if row['status'] in backend.BUSY else '')
             if self.table.exists(row['id']):
                 self.table.item(row['id'], values=values)
+                if self.only_queue:
+                    self.table.move(row['id'], '', index)
             else:
                 self.table.insert('', 'end', iid=row['id'], values=values)
         self.selection_changed()
@@ -1437,12 +1587,34 @@ class Desktop:
         ready = row and row['status'] == 'ready' and Path(row.get('blend', '')).is_file()
         self.list_enter.configure(state='normal' if ready else 'disabled')
         self.list_open.configure(state='normal' if row else 'disabled')
+        self.list_log.configure(state='normal' if row and row['status'] in LOG_STATUSES else 'disabled')
+        if self.only_queue:
+            self.list_cancel.configure(state='normal' if row and row['status'] == 'queued' else 'disabled')
+            self.list_skip.configure(state='normal' if row and row.get('can_skip_preparation') else 'disabled')
+
+    def skip_selected_preparation(self):
+        row = self.selected()
+        if row and row.get('can_skip_preparation'):
+            self.submit(lambda: self.studio.skip_preparation(row['id']), lambda _state: self.refresh_catalogue())
+
+    def cancel_selected_waiting(self):
+        row = self.selected()
+        if row and row['status'] == 'queued':
+            self.submit(lambda: self.studio.cancel(row['id']), lambda _state: self.refresh_catalogue())
+
+    def show_selected_error_log(self):
+        row = self.selected()
+        if row and row['status'] in LOG_STATUSES:
+            self.show_error_log(row['id'])
 
     def open_selected(self):
         row = self.selected()
         if row:
             identifier = row['id']
-            self.submit(lambda: self.studio.reopen(identifier), self.created)
+            if row.get('recovery') and row['status'] in LOG_STATUSES:
+                self.created(row)
+            else:
+                self.submit(lambda: self.studio.reopen(identifier), self.created)
 
     def enter_selected(self):
         row = self.selected()

@@ -1,8 +1,38 @@
 """Single-PC world catalogue and serial queue for the native research UI."""
 from datetime import datetime, timezone
+from pathlib import Path
 import uuid
 
 from streetlab import production_studio as backend
+
+
+PREPARATION_STAGES = {'created', 'location', 'weather', 'atmosphere', 'world', 'mesh', 'cleanup',
+                      'detecting_windows_and_fixtures', 'road_recognition_and_camera_planning',
+                      'sky_line_detection_and_cleanup'}
+
+
+def preparation_skip_target(state):
+    running = state['status'] == 'generating' and state.get('worker_running')
+    recovery = state.get('recovery') if state['status'] in {'prepared', 'interrupted', 'error', 'cancelled'} else None
+    folder = state.get('build_dir') if running else (recovery or {}).get('build_dir')
+    if not folder:
+        return None
+    path = Path(folder)
+    try:
+        job = backend.read(path / 'build.json')
+    except (OSError, ValueError):
+        return None
+    stage = job.get('failed_stage') if job.get('status') == 'interrupted' else job.get('status')
+    # An invalid saved road plan can surface during initial capture. A retry
+    # with the preparation override can use the fixed-view capture instead.
+    if not running and stage in {'initializing', 'initializing_and_rendering'}:
+        try:
+            budget = backend.read(path / 'preparation_budget.json')
+        except (OSError, ValueError):
+            budget = {}
+        if budget.get('status') != 'skipped':
+            return path / 'preparation/skip_requested.json'
+    return path / 'preparation/skip_requested.json' if stage in PREPARATION_STAGES else None
 
 
 def model_choices(catalogue=None):
@@ -50,6 +80,10 @@ class WorldQueue(backend.Studio):
             state = super().state(identifier)
             if state['status'] == 'queued':
                 state['queue_position'] = next((i + 1 for i, job in enumerate(self.waiting) if job[0] == identifier), None)
+            target = preparation_skip_target(state)
+            if target is not None:
+                state['preparation_skip_requested'] = target.is_file()
+                state['can_skip_preparation'] = not target.is_file() or state['status'] != 'generating'
             return state
 
     def catalogue(self):
@@ -128,7 +162,7 @@ class WorldQueue(backend.Studio):
 
     def enqueue(self, identifier, action, data=None):
         data = data or {}
-        if action not in {'prepare', 'generate'}:
+        if action not in {'prepare', 'generate', 'auto'}:
             raise ValueError('不明な操作です。')
         with self.lock:
             state = self.state(identifier)
@@ -141,7 +175,7 @@ class WorldQueue(backend.Studio):
                     raise ValueError('再開できる保存済み世界がありません。世界の再生成は行いません。')
             if state['status'] in backend.BUSY | {'queued'} or (state['status']=='ready' and not recovery) or identifier in self.chat_busy:
                 raise ValueError('この世界はすでに処理中、待機中、または完成しています。')
-            if action == 'prepare' and not any(m['role'] == 'user' for m in state['messages']):
+            if action in {'prepare', 'auto'} and not any(m['role'] == 'user' for m in state['messages']):
                 raise ValueError('世界の内容を入力してください。')
             review = data.get('review_settings')
             changed_settings, review_key = {}, ''
@@ -156,16 +190,19 @@ class WorldQueue(backend.Studio):
             if action == 'generate':
                 if state['status'] != 'prepared' and not recovery:
                     raise ValueError('先に内容を確認してください。')
-                if state['settings']['mode'] == 'live' and not state['settings'].get('existing_source') and not recovery:
-                    if data.get('confirm_paid') is not True:
-                        raise ValueError('Atlasのクレジット使用を確認してください。')
-                    from streetlab.world_api import load_api_key
-                    if not (review_key or self.keys.get(identifier) or load_api_key()):
-                        raise ValueError('APIキーを入力してください。')
+            if action in {'generate', 'auto'} and state['settings']['mode'] == 'live' and not state['settings'].get('existing_source') and not recovery:
+                if data.get('confirm_paid') is not True:
+                    raise ValueError('Atlasのクレジット使用を確認してください。')
+                from streetlab.world_api import load_api_key
+                if not (review_key or self.keys.get(identifier) or load_api_key()):
+                    raise ValueError('APIキーを入力してください。')
             saved = {key: value for key, value in state.items()
                      if key in {'conditions', 'request', 'conversation_dir','build_dir','phase','error_stage'}}
             if recovery:
                 saved.update(recovery_mode=data['recovery_mode'],build_dir=recovery['build_dir'])
+                if data['recovery_mode'] == 'resume':
+                    from streetlab.studio_recovery import prior_attempt
+                    saved['resume_timing'] = prior_attempt(self.directory(identifier), state)
             saved.update(status='queued', queued_action=action, queued_at=backend.now(), mode=state['settings']['mode'])
             if changed_settings:
                 session = self.session(identifier)
@@ -209,6 +246,25 @@ class WorldQueue(backend.Studio):
                 item.update(status='cancelled', error='待機を取り消しました。')
                 backend.save(path, item)
             return super().cancel(identifier)
+
+    def set_time_limits(self, identifier, preparation, lighting):
+        limits = backend.validate_time_limits(preparation, lighting)
+        with self.lock:
+            session = self.session(identifier)
+            session['settings'].update(limits)
+            backend.save(self.directory(identifier) / 'session.json', session)
+            return self.state(identifier)
+
+    def skip_preparation(self, identifier):
+        with self.lock:
+            state = self.state(identifier)
+            target = preparation_skip_target(state)
+            if target is None:
+                raise ValueError('スキップできる準備工程が見つかりません。')
+            backend.save(target, {'requested_at': backend.now()})
+            if state['status'] == 'generating':
+                return self.state(identifier)
+            return self.enqueue(identifier, 'generate', {'recovery_mode': 'resume'})
 
     def queue_relight(self, identifier, clock):
         from streetlab.studio_recovery import retime_build

@@ -126,7 +126,8 @@ def capture_context(folder, placement='auto', placement_run=None):
         else:
             condition += '。屋内。床を確認した地点からの固定視点で照明を比較'
     elif fallback:
-        condition+='。準備時間制限により、床を確認した同じ地点の4方向で比較（道路の複数地点による評価は未実施）'
+        cause = '準備をスキップしたため' if bounded.get('manual_preparation_skip') else '準備時間制限により'
+        condition += '。' + cause + '、床を確認した同じ地点の4方向で比較（道路の複数地点による評価は未実施）'
     condition += f'、太陽高度 {sun["solar_position"]["elevation_deg"]:.1f}°'
     spec = {'blend': str(blend), 'frame': manifest['frame'], 'capture': capture,
             'world_strength': manifest.get('world_strength'), 'sky': sky, 'sun': sun, 'views': views}
@@ -319,6 +320,7 @@ class Search:
         self.judge = judge
         self.run_info = run_info or {}
         self.deadline = None
+        self.live_deadline = None
         self.appearances = {}
         self.photos = self.spec.get('perspective_capture', False)
         self.views = {v['image']: v for v in self.spec['views']}
@@ -335,11 +337,13 @@ class Search:
                 raise ValueError('特徴量の補助モデルが探索開始時から変更されています。')
 
     def check_budget(self):
-        if self.deadline is not None and time.monotonic() >= self.deadline:
+        deadline = self.live_deadline() if self.live_deadline else self.deadline
+        if deadline is not None and time.monotonic() >= deadline:
             raise SearchBudgetExpired
 
-    def explore(self, state, seed, *, rounds=None, minutes=None):
+    def explore(self, state, seed, *, rounds=None, minutes=None, live_deadline=None):
         self.deadline = time.monotonic() + minutes * 60 if minutes is not None else None
+        self.live_deadline = live_deadline
         if minutes is not None:
             state['retained_finalists'] = list(dict.fromkeys(
                 [*state.get('retained_finalists', []), state['best']]))
@@ -363,6 +367,7 @@ class Search:
         finally:
             # Final comparisons are completed even after the exploration budget.
             self.deadline = None
+            self.live_deadline = None
 
     def images(self, candidate, knobs, names):
         if candidate == 'initial':
@@ -666,7 +671,7 @@ def link(root, path):
 
 def run_search(folder, *, output=None, resume=None, rounds=None, minutes=None, seed=None, model=None,
                env_file=None, placement='auto', placement_run=None, dry_run=False, progress=None,
-               feature_guidance=None):
+               feature_guidance=None, studio_timing=None, live_limit=None):
     selected = model or api_settings(env_file or ROOT / '.env').get('LIGHTING_MODEL')
     if selected == 'brightness_four':
         raise ValueError('通常の光ループはVLMで画像を比較します。VLMのモデル名を指定してください。数値モデルの比較実験はlighting-feature-searchで実行できます。')
@@ -745,8 +750,27 @@ def run_search(folder, *, output=None, resume=None, rounds=None, minutes=None, s
                                                      default_headers={'User-Agent': 'curl/8.5.0'}))
             identity = requested_identity | {'model': resolved_model}
             judge = create_judge(client, resolved_model, photos=spec.get('perspective_capture', False))
-        if previous and previous['identity'] != identity:
+        from streetlab import lighting_status
+        if previous and lighting_status.resume_identity(previous['identity'],
+                guidance.get('search_implementation')) != identity:
             raise ValueError('再開元の街・撮影条件・審査モデル・乱数と一致しません。別モデルは再開元を指定せず開始してください。')
+        used, finished = lighting_status.lighting_time(source, studio_timing) if studio_timing is not None else (0, False)
+        extending = False
+        if source and live_limit and studio_timing is not None:
+            from streetlab.work_clock import seconds
+            previous_clock = lighting_status.read(source / 'lighting_clock.json')
+            previous_limit = seconds(previous_clock.get('limit_seconds'))
+            if not previous_limit:
+                previous_limit = 60 * seconds(lighting_status.read(source / 'run.json').get('minutes'))
+            extending = bool(previous_limit and live_limit() > max(previous_limit, used))
+        if studio_timing is not None and source:
+            completed = lighting_status.read(source / 'summary.json')
+            selected_result = next((item for item in completed.get('finalists', [])
+                if item.get('id') == completed.get('recommended')), {})
+            if not extending and selected_result.get('blend') and Path(selected_result['blend']).is_file():
+                if progress:
+                    progress('finalizing')
+                return source
         output = allocate_run(parent, identity['model'])
         resources.enter_context(run_lock(output))
         run_info = {'name': output.name, 'model': identity['model'],
@@ -763,7 +787,7 @@ def run_search(folder, *, output=None, resume=None, rounds=None, minutes=None, s
         update_history(parent)
         print('今回の保存先:', output, flush=True)
         state_file = output / 'state.json'
-        state = resume_cache(source, output, identity) if source else None
+        state = resume_cache(source, output, previous['identity']) if source else None
         if state is None:
             initial = baseline_knobs(spec['capture'], layout['anchors'] if layout else ())
             state = {'identity': identity, 'knobs': {'initial': initial},
@@ -775,12 +799,34 @@ def run_search(folder, *, output=None, resume=None, rounds=None, minutes=None, s
             if layout and layout.get('legacy'):
                 state['legacy_placement'] = True
             save(state_file, state)
+        elif state['identity'] != identity:
+            state['identity'] = identity
+            save(state_file, state)
         from openai import APIError
         try:
             search = Search(output, context, judge, run_info)
-            if progress:
-                progress('searching')
-            reason = search.explore(state, selected_seed, rounds=rounds, minutes=minutes)
+            if studio_timing is None:
+                if progress:
+                    progress('searching')
+                reason = search.explore(state, selected_seed, rounds=rounds, minutes=minutes)
+            else:
+                from streetlab.work_clock import record
+                started = time.monotonic()
+                limit = live_limit() if live_limit else minutes * 60
+                remaining = max(0, limit - used)
+                if source:
+                    print(f'照明ループを再開: 消化済み {used/60:.1f} 分、残り上限 {remaining/60:.1f} 分', flush=True)
+                with record(output / 'lighting_clock.json', used, live_limit or limit):
+                    if (finished and not extending) or remaining <= 0:
+                        reason = '保存済みの探索結果で最終処理を再開'
+                    else:
+                        if progress:
+                            progress('searching')
+                        deadline = {'live_deadline': lambda: started + live_limit() - used} if live_limit else {}
+                        reason = search.explore(state, selected_seed, rounds=rounds, minutes=remaining / 60, **deadline)
+                if live_limit:
+                    run_info['minutes'] = lighting_status.read(output / 'lighting_clock.json')['limit_seconds'] / 60
+                    save(output / 'run.json', run_info)
             if progress:
                 progress('finalizing')
             search.finish(state, reason)

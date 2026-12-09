@@ -10,7 +10,6 @@ from datetime import datetime, timezone
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
-import math
 import os
 from pathlib import Path
 import re
@@ -178,6 +177,24 @@ def chat_reply(messages, mode):
     return '希望を受け取りました。「条件を確認する」から内容を確かめて、世界の準備へ進みましょう。'
 
 
+def limit_minutes(value, label):
+    if isinstance(value, bool):
+        raise ValueError(f'{label}を数値で入力してください。')
+    try:
+        minutes = float(value)
+    except (ValueError, TypeError):
+        raise ValueError(f'{label}を数値で入力してください。') from None
+    if not 0.1 <= minutes <= 1440:
+        raise ValueError(f'{label}は0.1〜1440分で入力してください。')
+    return minutes
+
+
+def validate_time_limits(preparation, lighting):
+    minutes = limit_minutes(lighting, '照明ループの時間')
+    preparation = limit_minutes(preparation, '準備全体の時間')
+    return {'minutes': minutes, 'sky_minutes': preparation, 'preparation_minutes': preparation}
+
+
 def validate_settings(data):
     world = data.get('world_name')
     name = world if world is not None else data.get('name', '')
@@ -186,24 +203,8 @@ def validate_settings(data):
         raise ValueError('世界の名前を100文字以内で入力してください。' if world is not None else '名前を100文字以内で入力してください。')
     if world is None and (not isinstance(student, str) or not student.strip() or len(student) > 80):
         raise ValueError('学籍番号を80文字以内で入力してください。')
-    minutes = data.get('minutes', 30)
-    if isinstance(minutes, bool):
-        raise ValueError('ループ時間を数値で入力してください。')
-    try:
-        minutes = float(minutes)
-    except (ValueError, TypeError):
-        raise ValueError('ループ時間を数値で入力してください。') from None
-    if not math.isfinite(minutes) or not 0.1 <= minutes <= 1440:
-        raise ValueError('ループ時間は0.1〜1440分で入力してください。')
-    sky_minutes = data.get('preparation_minutes', data.get('sky_minutes', 20))
-    if isinstance(sky_minutes, bool):
-        raise ValueError('準備全体の時間を数値で入力してください。')
-    try:
-        sky_minutes = float(sky_minutes)
-    except (ValueError, TypeError):
-        raise ValueError('準備全体の時間を数値で入力してください。') from None
-    if not math.isfinite(sky_minutes) or not 0.1 <= sky_minutes <= 1440:
-        raise ValueError('準備全体の時間は0.1〜1440分で入力してください。')
+    limits = validate_time_limits(data.get('preparation_minutes', data.get('sky_minutes', 20)),
+                                  data.get('minutes', 30))
     mode, chat = data.get('mode', 'demo'), data.get('chat_mode', 'guided')
     if mode not in {'demo', 'live'} or chat not in {'guided', 'hpc'}:
         raise ValueError('実行モードを選び直してください。')
@@ -212,7 +213,7 @@ def validate_settings(data):
     key = data.get('api_key', '')
     if not isinstance(key, str) or len(key) > 1000 or any(ord(c) < 32 for c in key):
         raise ValueError('APIキーを確認してください。')
-    result = {'minutes': minutes, 'sky_minutes': sky_minutes, 'preparation_minutes': sky_minutes, 'mode': mode, 'chat_mode': chat}
+    result = {**limits, 'mode': mode, 'chat_mode': chat}
     if world is None:
         result.update(name=name.strip(), student_id=student.strip())
     else:
@@ -389,6 +390,12 @@ class Studio:
                     estimates[name] = statistics.median(values)
             estimates['lighting'] = minutes * 60
             state['eta_source'] = 'history' if measured else 'initial'
+            if phase == 'lighting' and state.get('search_dir'):
+                from streetlab.lighting_status import read as read_lighting
+                from streetlab.work_clock import remaining
+                clock = read_lighting(Path(state['search_dir']) / 'lighting_clock.json')
+                if 'elapsed_seconds' in clock:
+                    elapsed = estimates['lighting'] - remaining(clock, estimates['lighting'], now())
         state['phase_label'] = LABELS[phase]
         state['progress'] = min(98, round(index / len(PHASES) * 100 + min(1, elapsed / estimates[phase]) * 7))
         # Never invent a zero-second completion while work is still running.
@@ -422,7 +429,7 @@ class Studio:
         return self.state(identifier)
 
     def start(self, identifier, action, data):
-        if action not in {'prepare', 'generate'}:
+        if action not in {'prepare', 'generate', 'auto'}:
             raise ValueError('不明な操作です。')
         with self.lock:
             state = self.state(identifier)
@@ -437,36 +444,43 @@ class Studio:
                 recovery=describe(directory,state)
                 if action!='generate' or recovery_mode not in {'resume','restart'} or recovery is None:
                     raise ValueError('再開できる保存済み世界がありません。世界の再生成は行いません。')
-            if action == 'prepare':
+            if action in {'prepare', 'auto'}:
                 if not any(m['role'] == 'user' for m in session['messages']):
                     raise ValueError('行きたい世界を会話で教えてください。')
                 save(directory / 'conversation.json', {'conversation_id': identifier, 'messages': session['messages']})
             else:
                 if state['status'] != 'prepared':
                     raise ValueError('先に条件を確認してください。')
-                if session['settings']['mode'] == 'live' and not session['settings'].get('existing_source') and not recovery:
-                    if data.get('confirm_paid') is not True:
-                        raise ValueError('Atlasのクレジット使用を確認してください。')
-                    from streetlab.world_api import load_api_key
-                    key = self.keys.get(identifier) or load_api_key()
-                    if not key:
-                        raise ValueError('APIキーを入力してから、もう一度生成してください。')
+            paid = (action in {'generate', 'auto'} and session['settings']['mode'] == 'live'
+                    and not session['settings'].get('existing_source') and not recovery)
+            if paid:
+                if data.get('confirm_paid') is not True:
+                    raise ValueError('Atlasのクレジット使用を確認してください。')
+                from streetlab.world_api import load_api_key
+                key = self.keys.get(identifier) or load_api_key()
+                if not key:
+                    raise ValueError('APIキーを入力してから、もう一度生成してください。')
             if self.has_running_jobs():
                 raise ValueError('別の制作を処理中です。完了後に実行してください。')
             initial = {k: v for k, v in state.items() if k in {'conditions', 'request', 'conversation_dir'}}
+            if state.get('queued_at') is not None:
+                initial.update(queue_action=action, queued_at=state['queued_at'])
             initial.update(status='preparing' if action == 'prepare' else 'generating',
-                           phase='extracting' if action == 'prepare' else 'lighting_check', phase_started_at=now(),
+                           phase='extracting' if action in {'prepare', 'auto'} else 'lighting_check', phase_started_at=now(),
                            started_at=now(), mode=session['settings']['mode'])
             if recovery:
                 initial.update(recovery_mode=recovery_mode,recovery_build_dir=recovery['build_dir'],
                                build_dir=recovery['build_dir'])
+                if recovery_mode == 'resume':
+                    from streetlab.studio_recovery import prior_attempt
+                    initial['resume_timing'] = prior_attempt(directory, state)
             log_path = directory / 'pipeline.log'
             initial['pipeline_log_offset'] = log_path.stat().st_size if log_path.is_file() else 0
             save(directory / 'worker.json', initial)
             environment = os.environ.copy()
             environment['PYTHONPATH'] = str(ROOT / 'src')
             environment['PYTHONUTF8'] = '1'
-            if action == 'generate' and session['settings']['mode'] == 'live' and not session['settings'].get('existing_source') and not recovery:
+            if paid:
                 environment['ATLAS_API_KEY'] = key
             else:
                 environment.pop('ATLAS_API_KEY', None)
@@ -541,12 +555,16 @@ class Studio:
     def cancel(self, identifier):
         with self.lock:
             process = self.processes.get(identifier)
+            stopped_at = now()
             if process is not None and process.poll() is None:
                 stop_process(process)
             state = self.state(identifier)
             if state['status'] in BUSY or state['status'] == 'interrupted':
-                save(self.directory(identifier) / 'worker.json', {
-                    'status': 'cancelled', 'error': 'PC側の処理を停止しました。依頼済みのAtlas処理はサーバー側で続く場合があります。会話と生成記録は保持しています。'})
+                path = self.directory(identifier) / 'worker.json'
+                item = read(path)
+                item.update(status='cancelled', stopped_at=stopped_at,
+                    error='PC側の処理を停止しました。依頼済みのAtlas処理はサーバー側で続く場合があります。会話と生成記録は保持しています。')
+                save(path, item)
             self.keys.pop(identifier, None)
         return self.state(identifier)
 
@@ -630,8 +648,9 @@ class Progress:
                 self.update(phase=phase, phase_started_at=now())
 
 
-def prepare_job(directory, session, progress):
+def prepare_job(directory, session, progress, *, auto=False):
     data = read(directory / 'conversation.json')
+    next_status = 'generating' if auto else 'prepared'
     if session['settings'].get('prompt_mode')=='atlas_ready':
         from streetlab.atlas_prompt_input import prepare
         from streetlab.conversation import PlaceNeedsReview
@@ -643,7 +662,7 @@ def prepare_job(directory, session, progress):
             raise PipelineError('lighting_reference_unresolved','local',
                 '照明の基準地点を確認できませんでした。作成画面の「照明の基準地点」に、'
                 '施設名の代わりに所在する市区町村名を入力してください。') from exc
-        progress.update(status='prepared',conditions=conditions,request=request,conversation_dir=str(source))
+        progress.update(status=next_status, conditions=conditions, request=request, conversation_dir=str(source))
         return
     if session['settings']['mode'] == 'demo':
         conditions = guided_conditions(data['messages'])
@@ -660,7 +679,7 @@ def prepare_job(directory, session, progress):
                    'world_prompt': {'type': 'text', 'text_prompt': prompt}}
         # This sample is explicitly not an HPC interpretation of the conversation.
         save(directory / 'marble_request.preview.json', request)
-        progress.update(status='prepared', conditions=conditions, request=request, demo_fixed_scene=True)
+        progress.update(status=next_status, conditions=conditions, request=request, demo_fixed_scene=True)
         return
     from streetlab import conversation, build_world
     model = read(ROOT / 'config/build_world.json')['model']
@@ -682,7 +701,7 @@ def prepare_job(directory, session, progress):
     # The existing default location is a solar/weather reference, not a user preference.
     conditions['location_usage'] = 'lighting_reference' if location.get('source') == 'config_default' else 'requested_place'
     conditions['local_datetime'] = read(source / 'time_selection.json')['local_datetime']
-    progress.update(status='prepared', conditions=conditions, request=read(source / 'marble_request.json'),
+    progress.update(status=next_status, conditions=conditions, request=read(source / 'marble_request.json'),
                     conversation_dir=str(source))
 
 
@@ -741,13 +760,33 @@ def run_studio_build(folder, session, progress):
     """Shared cleanup, capture and lighting pipeline for generated/imported worlds."""
     from contextlib import nullcontext
     from streetlab import build_world, lighting_search
+    from streetlab.lighting_status import resume_source, active_run, annotate
+    from streetlab.work_clock import watched_number
+    settings = session['settings']
+    session_file = progress.directory / 'session.json'
+    preparation = watched_number(session_file, 'preparation_minutes',
+                                 settings.get('preparation_minutes', settings.get('sky_minutes', 20)), section='settings')
+    lighting = watched_number(session_file, 'minutes', settings['minutes'], section='settings')
+
+    def preparation_limit():
+        return preparation() * 60
+
+    def lighting_limit():
+        return lighting() * 60
+
     with build_world.run_lock(folder):
         job = build_world.read(folder / 'build.json')
-        job['config']['sky_minutes'] = session['settings'].get('sky_minutes', 20)
-        job['config']['preparation_minutes'] = session['settings'].get('preparation_minutes', session['settings'].get('sky_minutes', 20))
+        job['config']['sky_minutes'] = job['config']['preparation_minutes'] = preparation()
         build_world.capture_mode(job['config'], True)
         job['config'].setdefault('inventory', {})['enabled'] = False
         build_world.save(folder / 'build.json', job)
+        timing = progress.value.get('resume_timing') or {}
+        model = session['settings'].get('lighting_model')
+        continuing = progress.value.get('recovery_mode') == 'resume'
+        resume = None
+        if continuing and timing.get('phase') in {'lighting', 'finalizing', 'evaluation_export'}:
+            if job['status'] == 'complete' and build_world.result_exists(folder):
+                resume = resume_source(folder, model, placement='off', strict=True)
         done = threading.Event()
         mapping = BUILD_PHASES
 
@@ -761,9 +800,13 @@ def run_studio_build(folder, session, progress):
                     pass
         observer = threading.Thread(target=observe, daemon=True)
         observer.start()
+        execute_options = {'preparation_limit': preparation_limit}
+        if timing.get('stopped_at'):
+            execute_options['stopped_at'] = timing['stopped_at']
         try:
-            with (nullcontext() if session['settings'].get('existing_source') or progress.value.get('recovery_mode') else build_world.pinned_world_key()):
-                build_world.execute(folder)
+            if resume is None:
+                with (nullcontext() if session['settings'].get('existing_source') or progress.value.get('recovery_mode') else build_world.pinned_world_key()):
+                    build_world.execute(folder, **execute_options)
         finally:
             done.set()
             observer.join(timeout=2)
@@ -772,8 +815,8 @@ def run_studio_build(folder, session, progress):
         lighting_timer = time.monotonic()
         loop_timer = None
         loop_seconds = None
-        from streetlab.lighting_status import resume_source,active_run,annotate
-        resume=resume_source(folder,session['settings'].get('lighting_model'),placement='off')
+        if resume is None:
+            resume = resume_source(folder, model, placement='off', strict=continuing)
         if resume:
             progress.note('同じ世界の保存済み照明判定・撮影画像を引き継いで再開します。')
         def lighting_progress(stage):
@@ -785,10 +828,12 @@ def run_studio_build(folder, session, progress):
             elif stage == 'finalizing' and loop_timer is not None:
                 loop_seconds = max(0, time.monotonic() - loop_timer)
             progress.phase('lighting' if stage == 'searching' else 'finalizing')
-        output = lighting_search.run_search(folder, resume=resume,minutes=session['settings']['minutes'],
-            model=session['settings'].get('lighting_model'), placement='off', progress=lighting_progress)
-        save(output / 'studio_timing.json', {'started_at': lighting_started, 'completed_at': now(),
-            'loop_seconds': loop_seconds, 'total_seconds': max(0, time.monotonic() - lighting_timer)})
+        output = lighting_search.run_search(folder, resume=resume, minutes=lighting(),
+            model=model, placement='off', progress=lighting_progress,
+            studio_timing=timing, live_limit=lighting_limit)
+        if output != resume:
+            save(output / 'studio_timing.json', {'started_at': lighting_started, 'completed_at': now(),
+                'loop_seconds': loop_seconds, 'total_seconds': max(0, time.monotonic() - lighting_timer)})
     summary = read(output / 'summary.json')
     lighting_counts=annotate(output)
     if lighting_counts['initial_only']:
@@ -810,18 +855,26 @@ def run_studio_build(folder, session, progress):
                     evaluation_dir=str(evaluation_folder),
                     recommended=summary['recommended'], completed_at=now(),
                     lighting_progress_counts=lighting_counts,
+                    manual_preparation_skip=budget.get('status') == 'skipped',
                     sky_audit_missing=result_needs_sky_audit(
                         read(result_file) if result_file.is_file() else {}),
                     preparation_time_limited=budget.get('status')=='time_limit',
                     sky_time_limited='time_limit' in (cleanup.get('termination_reason'),
-                        cleanup.get('residual_termination_reason')), sky_verified=cleanup.get('sky_verified'))
+                        cleanup.get('residual_termination_reason')),
+                    sky_verified=False if budget.get('status') == 'skipped' else cleanup.get('sky_verified'))
 
 
 def worker(directory, action):
     progress = Progress(directory)
     try:
         session = read(directory / 'session.json')
-        (prepare_job if action == 'prepare' else generate_job)(directory, session, progress)
+        if action == 'auto':
+            prepare_job(directory, session, progress, auto=True)
+            if progress.value['status'] == 'generating':
+                progress.note('条件の整理が完了したため、自動で世界の生成に進みます。')
+                generate_job(directory, session, progress)
+        else:
+            (prepare_job if action == 'prepare' else generate_job)(directory, session, progress)
         return 0
     except Exception as exc:
         # Keep safe metadata across the pipeline; never expose provider bodies.
@@ -944,7 +997,7 @@ def main(argv=None):
     parser.add_argument('--port', type=int, default=8770)
     parser.add_argument('--no-browser', action='store_true')
     parser.add_argument('--worker', type=Path, help=argparse.SUPPRESS)
-    parser.add_argument('--action', choices=('prepare', 'generate'), help=argparse.SUPPRESS)
+    parser.add_argument('--action', choices=('prepare', 'generate', 'auto'), help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if args.worker:
         return worker(args.worker, args.action)

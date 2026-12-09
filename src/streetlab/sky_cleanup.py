@@ -181,6 +181,16 @@ def polygon_sky_mask(shape, polygons):
 
 
 CLEANUP_ALGORITHM = 'semantic-and-atlas-free-space-20261205-v18'
+SKY_SURVEY_REVISION = 'multi-direction-floor-survey-v1'
+
+
+def sky_selection_mode(total, expanded, visible_upper, *, semantic):
+    """Select a bounded set without clipping it to an arbitrary face order."""
+    if total and expanded * 5 < total * 3 and (expanded or semantic):
+        return 'full'
+    if semantic and 0 < visible_upper * 5 < total * 3:
+        return 'visible_upper'
+    return 'rejected'
 
 
 def cleanup_fingerprint(config, analysis, protection):
@@ -199,7 +209,7 @@ def filter_sky_points(images, views):
         for point in view["points"]:
             x,y = point
             color = image[min(h-1, int(y/1000*h)), min(w-1,int(x/1000*w))]
-            samples.append((view["id"],point,np.asarray(color)))
+            samples.append((view["id"],point,np.asarray(color).copy()))
     if not samples:
         return {v["id"]: [] for v in views}
     colors = np.asarray([s[2] for s in samples])
@@ -521,12 +531,20 @@ def run_blender(blender, stage, output, *, snapshot_root=None):
     environment.pop('STREETLAB_SKY_SNAPSHOT_ROOT',None)
     if snapshot_root is not None:
         environment['STREETLAB_SKY_SNAPSHOT_ROOT']=str(Path(snapshot_root).resolve())
+    rejection = output / 'apply_rejection.json'
+    if stage == 'apply':
+        rejection.unlink(missing_ok=True)
     with (output / (stage + ".log")).open("w", encoding="utf-8") as log:
         result = subprocess.run([str(blender), "--background", "--factory-startup", "--disable-autoexec", "--python-exit-code", "1",
                                  "--python", str(CODE_DIR / "sky_cleanup_blender.py"), "--", stage, str(output)],
                                 stdout=log, stderr=subprocess.STDOUT, check=False,env=environment,
                                 stdin=subprocess.DEVNULL,creationflags=subprocess.CREATE_NO_WINDOW if os.name=='nt' else 0)
     if result.returncode:
+        if stage == 'apply' and rejection.is_file():
+            from streetlab.pipeline_errors import PipelineError
+            raise PipelineError('sky_selection_unsafe', 'local',
+                '空として除去できる範囲を安全に絞れませんでした。元の世界を保存したまま停止しました。'
+                '選ばれた面の数は空の処理フォルダーの apply.log で確認できます。')
         raise RuntimeError(f"Blenderの処理が失敗しました。{output / (stage + '.log')} を確認してください。")
 
 
@@ -627,6 +645,8 @@ def main(argv=None):
         else:
             run_blender(blender, "apply", output)
     report = json.loads((output / "report.json").read_text(encoding="utf-8"))
+    if report.get('selection_mode') == 'visible_upper':
+        print('空の除去範囲が広がりすぎたため、複数視点で確認できた上側の面だけを除去しました。残りの空を確認します。', flush=True)
     print(f"上側の候補: {report['selected_faces']:,} / {report['total_faces']:,} 面", flush=True)
     print("確認用: sky_review.blend / 結果: street_without_sky.glb / 比較: view_00.png, view_00_after.png, view_00_overlay.png", flush=True)
     return output

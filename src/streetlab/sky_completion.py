@@ -15,6 +15,9 @@ def result_needs_sky_audit(result):
     A timeout snapshot is an intentional partial result. An absent residual
     result after successful base cleanup is not evidence of a completed audit.
     """
+    preparation = result.get('preparation_summary') or {}
+    if preparation.get('manual_preparation_skip') is True:
+        return False
     cleanup = result.get('cleanup_summary') or {}
     if not cleanup:
         return False
@@ -27,7 +30,6 @@ def result_needs_sky_audit(result):
         return True
     if cleanup.get('termination_reason') == 'time_limit':
         return False
-    preparation = result.get('preparation_summary') or {}
     if (preparation.get('sky_review_incomplete') is True
             and 'cleanup' in (preparation.get('limited_steps') or [])):
         return False

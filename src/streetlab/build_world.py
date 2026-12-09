@@ -132,7 +132,7 @@ def result_exists(folder):
         return False
     result = read(result_file)
     summary=result.get('preparation_summary') or {}
-    if summary.get('sky_baseline_only'):
+    if summary.get('sky_baseline_only') and summary.get('manual_preparation_skip') is not True:
         # Uncleaned raw geometry is invalid; a bounded review is separate metadata.
         return False
     if not all(result.get(key) and Path(result[key]).is_file() for key in ('dark_blend', 'dark_glb', 'initial_blend')):
@@ -169,7 +169,7 @@ def recover_saved_initialization(folder,job):
     This accepts bounded preparation without declaring its sky review complete.
     It neither edits the scene nor repeats preparation, capture or API requests.
     """
-    if job.get('status')!='interrupted' or job.get('failed_stage')!='initializing_and_rendering':
+    if (job.get('failed_stage') or job.get('status')) != 'initializing_and_rendering':
         return False
     request_file=folder/'initialize_request.json'
     if not request_file.is_file() or not result_exists(folder):
@@ -425,11 +425,12 @@ def resolve_scene_time(config, location, folder):
     return datetime.fromisoformat(chosen_time['local_datetime'])
 
 
-def execute(folder):
+def execute(folder, *, stopped_at=None, preparation_limit=None):
     job_file = folder / 'build.json'
     job = read(job_file)
     config = job['config']
-    resume_stage=job.get('failed_stage')
+    resume_stage=job.get('failed_stage') or job.get('status')
+    previous_update=job_file.stat().st_mtime
     preparation_started=time.monotonic()
     preparation_wall=time.time()
     world_dir = Path(config['world_dir'])
@@ -535,7 +536,9 @@ def execute(folder):
             from streetlab.preparation import run as prepare_bounded
             checkpoint,polished,inventory,road_plan,preparation_summary=prepare_bounded(
                 folder,source,config,stage,started_at=preparation_wall,
-                prior_seconds=time.monotonic()-preparation_started,resume_from=resume_stage)
+                prior_seconds=time.monotonic()-preparation_started,resume_from=resume_stage,
+                stopped_at=stopped_at or previous_update, live_limit=preparation_limit)
+            initialization_started=time.monotonic()
         else:
             stage('cleanup')
             with sky_budget.limit(config.get('sky_minutes'), folder/'sky_budget.json'):
@@ -624,7 +627,8 @@ def execute(folder):
                 '初期シーンまたは撮影画像・設定がそろっていません。今回のbuild/initialize.logを確認してください。')
         result = read(folder / 'result.json')
         if preparation_summary is not None:
-            preparation_summary['total_elapsed_seconds']=time.monotonic()-preparation_started
+            preparation_elapsed = preparation_summary.get('elapsed_seconds', initialization_started-preparation_started)
+            preparation_summary['total_elapsed_seconds']=preparation_elapsed+time.monotonic()-initialization_started
             preparation_summary['completed_at']=time.time()
             result['preparation_summary']=preparation_summary
             save(folder/'preparation_summary.json',preparation_summary)
@@ -635,11 +639,12 @@ def execute(folder):
             save(folder/'result.json',result)
         reused_preparation = (preparation_summary or {}).get('reused_from_build')
         if reused_preparation:
-            previous_cleanup = read(Path(reused_preparation) / 'result.json').get('cleanup_summary')
-            if previous_cleanup:
-                result['cleanup_summary'] = previous_cleanup
-                save(folder/'result.json', result)
-        elif checkpoint is None and not preserve_overhead:
+            if preparation_summary.get('reused_initialized_geometry'):
+                previous_cleanup = read(Path(reused_preparation) / 'result.json').get('cleanup_summary')
+                if previous_cleanup:
+                    result['cleanup_summary'] = previous_cleanup
+                    save(folder/'result.json', result)
+        elif checkpoint is None and not preserve_overhead and not (preparation_summary or {}).get('manual_preparation_skip'):
             checkpoint,_=cleanup_state(source)
         if checkpoint and (checkpoint/'preparation.json').is_file():
             cleanup_record=read(checkpoint/'preparation.json')
