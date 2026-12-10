@@ -65,21 +65,26 @@ def fingerprint(value):
     return sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
-def file_stamp(path):
+def file_stamp(path, original=None):
     stat = path.stat()
-    return [str(path), stat.st_size, stat.st_mtime_ns]
+    return [str(original or path), stat.st_size, stat.st_mtime_ns]
 
 
-def capture_context(folder, placement='auto', placement_run=None):
-    result = read(folder / 'result.json')
+def capture_context(folder, placement='auto', placement_run=None, *, archive=None):
+    container = archive or folder
+    result = read(container / 'result.json')
     bounded=result.get('preparation_summary') or {}
     fallback=bounded.get('fallback_capture') is True
     if (not result.get('capture_plan') and not fallback) or not result.get('render_settings'):
         raise ValueError('道路の本撮影が必要です。build --resume --with-capture で追加できます。')
-    manifest_path = Path(result['render_settings']).resolve(strict=True)
-    blend = Path(result['initial_blend']).resolve(strict=True)
+    original_manifest = Path(result['render_settings']).resolve()
+    original_blend = Path(result['initial_blend']).resolve()
+    manifest_path = container / 'renders' / original_manifest.name if archive else original_manifest
+    if archive and not manifest_path.is_file():
+        manifest_path = original_manifest
+    blend = container / 'street_initial.blend' if archive else original_blend
     manifest = read(manifest_path)
-    if Path(manifest['source_blend']).resolve() != blend:
+    if Path(manifest['source_blend']).resolve() != original_blend:
         raise ValueError('本撮影の元シーンが result.json の初期Blenderと一致しません。')
     sky, sun = manifest['sky'], manifest['sun']
     if not sky or not sun:
@@ -95,7 +100,8 @@ def capture_context(folder, placement='auto', placement_run=None):
     images = [v['image'] for v in views]
     if len(set(images)) != len(images) or any(Path(name).name != name for name in images):
         raise ValueError('本撮影の画像名が重複しているか無効です。')
-    plan = (read(Path(result['capture_plan'])) if not fallback else
+    planned = container / 'capture_plan.json'
+    plan = (read(planned if archive and planned.is_file() else Path(result['capture_plan'])) if not fallback else
             {'method':'floor-verified survey perspectives','views':result.get('camera_plan_views',[])})
     if not fallback and {v['camera'] for v in views} != {Path(v['image']).stem for v in plan['views']}:
         raise ValueError('本撮影のカメラと道路撮影計画が一致しません。')
@@ -107,7 +113,9 @@ def capture_context(folder, placement='auto', placement_run=None):
     if len(groups) == 1:
         groups = [[name] for name in explored]
     heldout = images[-heldout_count:]
-    period_path = folder / 'time_selection.json'
+    period_path = container / 'time_selection.json'
+    if archive and not period_path.is_file():
+        period_path = folder / 'time_selection.json'
     period = read(period_path).get('period') if period_path.is_file() else None
     night = sun['solar_position']['elevation_deg'] <= HORIZON_DEGREES
     use_placement = (placement_run is not None or placement == 'on'
@@ -129,7 +137,7 @@ def capture_context(folder, placement='auto', placement_run=None):
         cause = '準備をスキップしたため' if bounded.get('manual_preparation_skip') else '準備時間制限により'
         condition += '。' + cause + '、床を確認した同じ地点の4方向で比較（道路の複数地点による評価は未実施）'
     condition += f'、太陽高度 {sun["solar_position"]["elevation_deg"]:.1f}°'
-    spec = {'blend': str(blend), 'frame': manifest['frame'], 'capture': capture,
+    spec = {'blend': str(original_blend), 'frame': manifest['frame'], 'capture': capture,
             'world_strength': manifest.get('world_strength'), 'sky': sky, 'sun': sun, 'views': views}
     if photos:
         spec['perspective_capture'] = True
@@ -171,8 +179,9 @@ def capture_context(folder, placement='auto', placement_run=None):
             if result.get('inventory_file') and Path(result['inventory_file']).is_file():
                 raise ValueError('この街の配置記録に確定済みの灯具・窓がありません。空とカメラだけを調整する場合は --placement off を指定してください。')
             raise ValueError('この街の配置記録がありません。build --resume --with-lighting-search で配置検出と本撮影を揃えてください。')
-    signature = fingerprint([spec, plan, condition, file_stamp(blend),
-                             *[file_stamp(manifest_path.parent / name) for name in images]])
+    signature = fingerprint([spec, plan, condition, file_stamp(blend, original_blend),
+                             *[file_stamp(manifest_path.parent / name, original_manifest.parent / name) for name in images]])
+    spec['blend'] = str(blend)
     return spec, manifest_path.parent, groups, heldout, condition, signature
 
 
@@ -671,7 +680,7 @@ def link(root, path):
 
 def run_search(folder, *, output=None, resume=None, rounds=None, minutes=None, seed=None, model=None,
                env_file=None, placement='auto', placement_run=None, dry_run=False, progress=None,
-               feature_guidance=None, studio_timing=None, live_limit=None):
+               feature_guidance=None, studio_timing=None, live_limit=None, saved_capture=None):
     selected = model or api_settings(env_file or ROOT / '.env').get('LIGHTING_MODEL')
     if selected == 'brightness_four':
         raise ValueError('通常の光ループはVLMで画像を比較します。VLMのモデル名を指定してください。数値モデルの比較実験はlighting-feature-searchで実行できます。')
@@ -680,7 +689,7 @@ def run_search(folder, *, output=None, resume=None, rounds=None, minutes=None, s
         if saved_identity.get('protocol') == 'brightness-timed-branches-v1':
             raise ValueError('再開元は数値モデルの比較実験です。lighting-feature-search --resumeで再開してください。VLMでは新規探索を開始してください。')
     folder = Path(folder).resolve(strict=True)
-    context = capture_context(folder, placement, placement_run)
+    context = saved_capture or capture_context(folder, placement, placement_run)
     spec, _, groups, heldout, condition, signature = context
     layout = spec.get('placement')
     parent = Path(output).resolve() if output else None

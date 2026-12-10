@@ -56,6 +56,98 @@ def prior_attempt(directory, state):
             'stopped_at': stopped}
 
 
+def lighting_ancestors(build):
+    """Follow restarts only while the original world and time settings match."""
+    from streetlab.lighting_status import read as read_lighting
+    from streetlab.sky_checkpoint import source_hash
+
+    candidate = Path(build).resolve()
+    seen = set()
+    while candidate not in seen:
+        seen.add(candidate)
+        yield candidate
+        job = read_lighting(candidate / 'build.json')
+        restart = read_lighting(candidate / 'restart.json')
+        try:
+            previous = Path(restart['source_build']).resolve()
+            if previous in seen:
+                break
+            prior_config = read_lighting(previous / 'build.json')['config']
+            config = job['config']
+            old_world = (Path(prior_config['world_dir']) / 'street_textured.glb').resolve()
+            current_world = (Path(config['world_dir']) / 'street_textured.glb').resolve()
+            if (old_world != Path(restart['source_world']).resolve()
+                    or any(config.get(key) != prior_config.get(key) for key in ('date', 'time', 'fold'))
+                    or not valid_glb(old_world) or not valid_glb(current_world)
+                    or source_hash(old_world) != source_hash(current_world)):
+                break
+        except (OSError, ValueError, TypeError, KeyError):
+            break
+        candidate = previous
+
+
+def lighting_builds(build, directory):
+    known = set(lighting_ancestors(build))
+    for record in Path(directory).glob('restarts/*/restart.json'):
+        related = set(lighting_ancestors(record.parent))
+        if known.intersection(related):
+            known.update(related)
+    return sorted(known)
+
+
+def lighting_history(build, directory, settings, state):
+    from streetlab.lighting_status import compatible_captures, counts, lighting_time, owned_runs, read as read_lighting
+    from streetlab.work_clock import seconds
+
+    rows = []
+    model = settings.get('lighting_model')
+    timing = {**state, 'stopped_at': state.get('stopped_at') or state.get('updated_at')}
+    for candidate in lighting_builds(build, directory):
+        compatible = compatible_captures(candidate, model, placement='off')
+        runs = owned_runs(candidate)
+        job = read_lighting(candidate / 'build.json')
+        if not runs and job.get('failed_stage'):
+            rows.append({'build_dir': str(candidate), 'run': str(candidate),
+                         'started_at': (candidate / 'build.json').stat().st_mtime,
+                         'status': '照明前に停止', 'resumable': False, 'before_lighting': True,
+                         'completed_rounds': 0, 'image_judgments': 0,
+                         'elapsed_seconds': None, 'remaining_seconds': None})
+        for folder, metadata, stamp in runs:
+            progress = counts(folder)
+            elapsed, finished = lighting_time(folder, timing)
+            status = '探索終了' if finished else '中断・未完了'
+            failure = read_lighting(folder / 'studio_error.json')
+            if failure or (state.get('status') == 'error' and state.get('search_dir') == str(folder)):
+                status = 'エラーで停止'
+                failure = failure or state
+            if state.get('status') == 'generating' and state.get('search_dir') == str(folder):
+                status = '実行中'
+            limit = seconds(settings.get('minutes')) or seconds(metadata.get('minutes'))
+            try:
+                stamp = datetime.fromisoformat(metadata['created_at']).timestamp()
+            except (KeyError, ValueError, TypeError):
+                pass
+            rows.append({'build_dir': str(candidate), 'run': str(folder), 'started_at': stamp,
+                         'status': status, 'model': metadata.get('model'), 'error': failure.get('error_code'),
+                         'elapsed_seconds': elapsed, 'remaining_seconds': max(0, limit*60-elapsed),
+                         'finished': finished, 'resumable': folder in compatible, **progress})
+    return sorted(rows, key=lambda row: row['started_at'], reverse=True)
+
+
+def furthest_lighting_run(build, directory, model, timing):
+    from streetlab.lighting_status import owned_runs, resume_priority
+
+    choices = [(resume_priority(folder, timing), modified, candidate, folder)
+               for candidate in lighting_builds(build, directory)
+               for folder, metadata, modified in owned_runs(candidate)
+               if model is None or metadata.get('model') == model]
+    if choices:
+        priority, _, candidate, folder = max(choices)
+        if any(priority):
+            return candidate, folder
+    return Path(build).resolve(), None
+
+
 def describe(directory,state):
     if state['settings'].get('mode')!='live':return None
     try:
@@ -145,9 +237,32 @@ def run(directory,session,progress):
     mode=progress.value['recovery_mode']
     if mode not in {'resume','restart'}:raise ValueError('再開方法が不正です。')
     build=Path(progress.value['recovery_build_dir'])
+    requested = progress.value.get('lighting_resume_run')
     if mode=='restart':
         build=restart_build(directory,build)
         progress.note('保存済みの世界をコピーし、準備と照明ループを最初から実行します。前の結果は残しています。')
+    elif requested or not (build / 'preparation' / 'skip_requested.json').is_file():
+        model = session['settings']['lighting_model']
+        timing = progress.value.get('resume_timing') or {}
+        if requested:
+            from streetlab.lighting_status import owned_runs
+
+            target = Path(requested).resolve()
+            more_advanced = next((candidate for candidate in lighting_builds(build, directory)
+                                  if any(folder == target for folder, _, _ in owned_runs(candidate))), None)
+            if more_advanced is None:
+                raise ValueError('選んだ照明ループは、この世界の保存履歴にありません。')
+        else:
+            more_advanced, target = furthest_lighting_run(build, directory, model, timing)
+        if target is not None:
+            from streetlab.lighting_status import resume_source
+
+            resume_source(more_advanced, model, placement='off', timing=timing, requested=target)
+        if more_advanced != build.resolve():
+            build = more_advanced
+            progress.note('やり直し前の照明ループから、撮影画像・判定・実行時間を引き継ぎます。')
+        if target is not None:
+            progress.update(lighting_resume_run=str(target))
     job=read(build/'build.json')
     if mode == 'resume':
         if job['status'] == 'created' and (build / 'relight.json').is_file():

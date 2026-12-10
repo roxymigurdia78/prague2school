@@ -229,14 +229,14 @@ def write_creation_record(target, build, final_blend, session):
     return record
 
 
-def export_set(build, final_blend, session, *, root=None, notify=None):
+def export_set(build, final_blend, session, *, root=None, notify=None, capture_result=None):
     """Copy original GLB; pack initial/final scenes without touching source data."""
     from streetlab.quest_runtime import blender_environment
     from streetlab.blender_vr_quality import MAX_TEXTURE_EDGE,PROFILE_NAME
     from streetlab.sky_cleanup import find_blender
 
     build = Path(build)
-    result = read(build / 'result.json')
+    result = capture_result if capture_result is not None else read(build / 'result.json')
     config = read(build / 'build.json')['config']
     sources = {'marble': Path(config['world_dir']) / 'street_textured.glb',
                'before': Path(result['initial_blend']), 'after': Path(final_blend)}

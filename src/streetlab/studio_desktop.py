@@ -700,14 +700,19 @@ class Desktop:
 
     def created(self, state):
         self.current = state
-        backend.save(self.last_session, {'id': state['id']})
         self.render()
+        try:
+            backend.save(self.last_session, {'id': state['id']})
+        except OSError:
+            if not state.get('error'):
+                self.notice.set('この世界は表示できます。最後に開いた世界の記録を保存できませんでした。')
 
     def resume(self):
         self.submit(lambda: self.studio.state(backend.read(self.last_session)['id']), self.created)
 
     def submit(self, operation, callback=None):
         if self.pending:
+            self.notice.set('別の操作を処理中です。終わってからもう一度押してください。')
             return
         self.pending = True
         self.notice.set('処理しています…')
@@ -1525,15 +1530,18 @@ class Desktop:
         self.table.pack(fill='both', expand=True, pady=18)
         self.table.bind('<<TreeviewSelect>>', lambda _event: self.selection_changed())
         self.table.bind('<Double-1>', lambda _event: self.open_selected())
-        self.list_enter = self.button(self.body, '入る', self.enter_selected, True)
-        if only_queue:
-            self.list_enter.pack_forget()
+        self.table.bind('<Return>', lambda _event: self.open_or_enter_selected())
         actions = ttk.Frame(self.body)
         actions.pack(fill='x')
+        self.list_enter = self.button(actions, '内容を開く', self.open_or_enter_selected, True)
+        self.list_enter.pack(side='left', padx=(0, 10))
         self.list_open = self.button(actions, '内容を開く', self.open_selected)
-        self.list_open.pack(side='left', padx=(0, 10))
         self.list_log = self.button(actions, 'エラーログを見る', self.show_selected_error_log)
         self.list_log.pack(side='left', padx=(0, 10))
+        self.list_lighting_history = None
+        if not only_queue:
+            self.list_lighting_history = self.button(actions, '照明の履歴', self.show_lighting_history)
+            self.list_lighting_history.pack(side='left', padx=(0, 10))
         if only_queue:
             self.list_skip = self.button(self.body, '選んだ世界の準備をスキップ', self.skip_selected_preparation)
             self.list_cancel = self.button(self.body, '選んだ待機を取り消す', self.cancel_selected_waiting)
@@ -1584,10 +1592,19 @@ class Desktop:
 
     def selection_changed(self):
         row = self.selected()
-        ready = row and row['status'] == 'ready' and Path(row.get('blend', '')).is_file()
-        self.list_enter.configure(state='normal' if ready else 'disabled')
-        self.list_open.configure(state='normal' if row else 'disabled')
+        status = row['status'] if row else None
+        ready = status == 'ready' and Path(row.get('blend', '')).is_file()
+        label = {'queued': '待機状況を開く', 'preparing': '進捗を開く', 'generating': '進捗を開く',
+                 'error': '停止した内容を開く', 'interrupted': '停止した内容を開く',
+                 'cancelled': '停止した内容を開く'}.get(status, '内容を開く')
+        self.list_enter.configure(text='入る' if ready else label, state='normal' if row else 'disabled')
+        if ready:
+            self.list_open.pack(side='left', padx=(0, 10), before=self.list_log)
+        else:
+            self.list_open.pack_forget()
         self.list_log.configure(state='normal' if row and row['status'] in LOG_STATUSES else 'disabled')
+        if self.list_lighting_history:
+            self.list_lighting_history.configure(state='normal' if row and row.get('build_dir') else 'disabled')
         if self.only_queue:
             self.list_cancel.configure(state='normal' if row and row['status'] == 'queued' else 'disabled')
             self.list_skip.configure(state='normal' if row and row.get('can_skip_preparation') else 'disabled')
@@ -1607,11 +1624,86 @@ class Desktop:
         if row and row['status'] in LOG_STATUSES:
             self.show_error_log(row['id'])
 
+    def show_lighting_history(self):
+        world = self.selected()
+        if world:
+            self.submit(lambda: self.studio.lighting_history(world['id']),
+                        lambda rows: self.lighting_history_window(world, rows))
+
+    def lighting_history_window(self, world, rows):
+        if not rows:
+            messagebox.showinfo('照明の履歴', 'この世界に保存済みの照明ループはありません。', parent=self.window)
+            return
+        popup = tk.Toplevel(self.window)
+        popup.title('照明の履歴 — ' + world['settings'].get('world_name', '世界'))
+        popup.transient(self.window)
+        frame = ttk.Frame(popup, padding=14)
+        frame.pack(fill='both', expand=True)
+        columns = [('date', '開始日時', 150), ('status', '状態', 120), ('rounds', '完了周', 65),
+                   ('judgments', '画像判定', 75), ('elapsed', '消化', 80), ('remaining', '残り', 80)]
+        table = ttk.Treeview(frame, columns=[key for key, _, _ in columns], show='headings', selectmode='browse')
+        for key, label, width in columns:
+            table.heading(key, text=label)
+            table.column(key, width=width)
+        table.pack(fill='both', expand=True)
+        for index, row in enumerate(rows):
+            stamp = time.strftime('%m/%d %H:%M', time.localtime(row['started_at']))
+            table.insert('', 'end', iid=str(index), values=(stamp, row['status'], row['completed_rounds'],
+                         row['image_judgments'], duration(row['elapsed_seconds']), duration(row['remaining_seconds'])))
+        detail = ttk.Label(frame, wraplength=590)
+        detail.pack(anchor='w', pady=10)
+        actions = ttk.Frame(frame)
+        actions.pack(fill='x')
+
+        def selected():
+            items = table.selection()
+            return rows[int(items[0])] if items else None
+
+        def resume():
+            row = selected()
+            if row and row['resumable']:
+                self.submit(lambda: self.studio.enqueue(world['id'], 'generate',
+                            {'recovery_mode': 'resume', 'lighting_run': row['run']}),
+                            lambda state: (popup.destroy(), self.created(state)))
+
+        def open_folder():
+            row = selected()
+            if row:
+                os.startfile(row['run'])
+
+        resume_button = self.button(actions, 'この記録から再開', resume, True)
+        resume_button.pack(side='left', padx=(0, 10))
+        self.button(actions, '保存フォルダを開く', open_folder).pack(side='left')
+
+        def refresh(_event=None):
+            row = selected()
+            busy = world['status'] in backend.BUSY | {'queued'}
+            resume_button.configure(state='normal' if row and row['resumable'] and not busy else 'disabled')
+            if row:
+                message = '撮影画像と照明の判定、実行済み時間を引き継ぎます。' if row['resumable'] else (
+                    '当時の撮影データか評価モデルを確認できないため、この記録は閲覧できます。')
+                if row.get('before_lighting'):
+                    message = '照明ループを始める前に停止した記録です。保存フォルダを開いて準備ログを確認できます。'
+                if busy:
+                    message += ' 再開する場合は現在の処理を停止してから開き直してください。'
+                if row.get('error'):
+                    message += ' エラー番号 ' + row['error']
+                detail.configure(text=message)
+
+        table.bind('<<TreeviewSelect>>', refresh)
+        resumable = [i for i, row in enumerate(rows) if row['resumable']]
+        initial = max(resumable, key=lambda i: (rows[i]['completed_rounds'], rows[i]['image_judgments'],
+                                               rows[i]['elapsed_seconds']), default=0)
+        table.selection_set(str(initial))
+        table.see(str(initial))
+        refresh()
+
     def open_selected(self):
         row = self.selected()
         if row:
             identifier = row['id']
-            if row.get('recovery') and row['status'] in LOG_STATUSES:
+            if row['status'] in backend.BUSY | {'queued', 'ready'} or (
+                    row.get('recovery') and row['status'] in LOG_STATUSES | {'prepared', 'cancelled'}):
                 self.created(row)
             else:
                 self.submit(lambda: self.studio.reopen(identifier), self.created)
@@ -1625,6 +1717,12 @@ class Desktop:
                 self.open_ready_evaluation()
             else:
                 self.enter(False)
+    def open_or_enter_selected(self):
+        row = self.selected()
+        if row and row['status'] == 'ready' and Path(row.get('blend', '')).is_file():
+            self.enter_selected()
+        elif row:
+            self.open_selected()
 
     def export(self):
         path = filedialog.asksaveasfilename(parent=self.window, defaultextension='.json',
@@ -1643,19 +1741,47 @@ class Desktop:
                             '世界の表示にはBlenderを使います。体験モードで接続を確認できます。', parent=self.window)
 
     def tick(self):
-        self.poll_model_choices()
-        self.update_voice()
         if self._closed:
             return
         try:
-            while True:
+            self.process_ui_events()
+            for refresh in (self.poll_model_choices, self.update_voice, self.refresh_worker_views):
+                if self._closed:
+                    break
+                try:
+                    refresh()
+                except Exception as error:
+                    self.ui_update_failed(refresh.__name__, error)
+        finally:
+            if not self._closed:
+                self.window.after(750, self.tick)
+
+    def process_ui_events(self):
+        while not self._closed:
+            try:
                 callback, value, error = self.events.get_nowait()
-                self.pending = False
-                self.notice.set(error or '')
-                if callback:
+            except queue.Empty:
+                return
+            self.pending = False
+            self.notice.set(error or '')
+            if callback:
+                try:
                     callback(value)
-        except queue.Empty:
-            pass
+                except Exception as error:
+                    self.ui_update_failed('operation', error)
+
+    def ui_update_failed(self, operation, error):
+        if self._closed:
+            return
+        self.notice.set('画面の更新でエラーが発生しました。操作をもう一度試せます。')
+        failures = getattr(self, '_ui_update_failures', {})
+        signature = (type(error), str(error))
+        if failures.get(operation) != signature:
+            self.window.report_callback_exception(type(error), error, error.__traceback__)
+        failures[operation] = signature
+        self._ui_update_failures = failures
+
+    def refresh_worker_views(self):
         try:
             self.studio.dispatch()
             if self.screen == 'catalogue':
@@ -1685,17 +1811,25 @@ class Desktop:
                     self.update_queue()
             except (OSError, ValueError):
                 self.notice.set('制作記録を読み込めませんでした。保存先を確認してください。')
-        self.window.after(750, self.tick)
 
     def close(self):
         if self.live_voice and self.live_voice.running:
             self.voice_close_requested = True
             self.stop_voice()
             return
-        active = bool(self.studio.waiting) or self.studio.has_running_jobs()
-        if active or self.pending:
-            if not messagebox.askokcancel('制作アプリを終了', '実行中のPC側の処理を停止して終了しますか？\n'
-                                          '会話と制作記録は残ります。Atlasに依頼済みの処理は続く場合があります。', parent=self.window):
+        running = self.studio.has_running_jobs()
+        waiting = bool(self.studio.waiting)
+        if running or waiting or self.pending:
+            message = ['制作アプリを閉じますか？']
+            if running:
+                message.append('PC側で実行中の処理を停止します。保存済みの制作記録は残ります。')
+                message.append('Atlasに依頼済みの処理は続く場合があります。')
+            if waiting:
+                message.append('待ち行列にある開始前の登録を取り消します。')
+            if self.pending and not running:
+                message.append('まだ完了していない画面操作があります。')
+            message.append('処理を続ける場合は「キャンセル」を押してください。')
+            if not messagebox.askokcancel('制作アプリを終了', '\n'.join(message), parent=self.window):
                 return
         for process in (*self.studio.processes.values(),*self.studio.roof_processes.values()):
             if process.poll() is None:

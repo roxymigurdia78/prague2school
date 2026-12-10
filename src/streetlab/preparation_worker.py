@@ -59,8 +59,10 @@ def main(request_file):
             checkpoint,_=cleanup_state(source)
             state=read(checkpoint/'preparation.json') if checkpoint else {}
             review_incomplete=state.get('termination_reason')=='time_limit' or not sky_verified(state)
+            residual=state.get('residual_cleanup') or {}
             save(response,{'status':'complete','prepared':str(prepared),'source_sha256':original_digest,
-                           'sky_review_incomplete':review_incomplete})
+                           'sky_review_incomplete':review_incomplete,
+                           'sky_unconfirmed_views':residual.get('unconfirmed_views',[])})
         elif step=='inventory':
             from streetlab.build_world import run_inventory
             result=run_inventory(Path(request['build']),Path(request['prepared']),request['config'])

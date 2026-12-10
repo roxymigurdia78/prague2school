@@ -12,7 +12,7 @@ def sky_verified(record):
 def result_needs_sky_audit(result):
     """Identify the legacy resume bug, allowing explicitly bounded preparation.
 
-    A timeout snapshot is an intentional partial result. An absent residual
+    A timeout or a deferred audit is an intentional partial result. An absent residual
     result after successful base cleanup is not evidence of a completed audit.
     """
     preparation = result.get('preparation_summary') or {}
@@ -24,7 +24,7 @@ def result_needs_sky_audit(result):
     reason=cleanup.get('residual_termination_reason')
     if reason=='clear':
         return cleanup.get('sky_verified') is not True
-    if reason=='time_limit':
+    if reason in {'time_limit', 'audit_incomplete'}:
         return False
     if reason:
         return True

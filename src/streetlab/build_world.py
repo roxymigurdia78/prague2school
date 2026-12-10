@@ -121,8 +121,14 @@ def cleanup_complete(checkpoint, polished):
 def archive_unverified_initialization(folder):
     retained=folder/'sky_revisions'/('before-audit-'+datetime.now().strftime('%Y%m%d_%H%M%S_%f'))
     retained.mkdir(parents=True)
-    for name in ('street_initial.blend','result.json','initialize_request.json','camera.json'):
+    for name in ('street_initial.blend','result.json','initialize_request.json','camera.json','time_selection.json'):
         if (folder/name).is_file():shutil.copy2(folder/name,retained/name)
+    if (folder/'renders').is_dir():
+        shutil.copytree(folder/'renders', retained/'renders')
+    result = read(retained/'result.json') if (retained/'result.json').is_file() else {}
+    plan = result.get('capture_plan')
+    if plan and Path(plan).is_file():
+        shutil.copy2(plan, retained/'capture_plan.json')
     print('空の残骸確認が未完了のため、保存済みGLBから再開します。以前の初期シーンの控え: '+str(retained),flush=True)
 
 

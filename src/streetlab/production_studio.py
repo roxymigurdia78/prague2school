@@ -474,6 +474,8 @@ class Studio:
                 if recovery_mode == 'resume':
                     from streetlab.studio_recovery import prior_attempt
                     initial['resume_timing'] = prior_attempt(directory, state)
+                    if data.get('lighting_run'):
+                        initial['lighting_resume_run'] = data['lighting_run']
             log_path = directory / 'pipeline.log'
             initial['pipeline_log_offset'] = log_path.stat().st_size if log_path.is_file() else 0
             save(directory / 'worker.json', initial)
@@ -760,7 +762,8 @@ def run_studio_build(folder, session, progress):
     """Shared cleanup, capture and lighting pipeline for generated/imported worlds."""
     from contextlib import nullcontext
     from streetlab import build_world, lighting_search
-    from streetlab.lighting_status import resume_source, active_run, annotate
+    from streetlab.lighting_status import resume_source, active_run, annotate, compatible_captures
+    from streetlab.lighting_checkpoint import preserve_capture
     from streetlab.work_clock import watched_number
     settings = session['settings']
     session_file = progress.directory / 'session.json'
@@ -784,9 +787,13 @@ def run_studio_build(folder, session, progress):
         model = session['settings'].get('lighting_model')
         continuing = progress.value.get('recovery_mode') == 'resume'
         resume = None
-        if continuing and timing.get('phase') in {'lighting', 'finalizing', 'evaluation_export'}:
+        requested = progress.value.get('lighting_resume_run') if continuing else None
+        if requested:
+            resume = resume_source(folder, model, placement='off', strict=True, timing=timing, requested=requested)
+        elif continuing and not (folder / 'preparation' / 'skip_requested.json').is_file():
             if job['status'] == 'complete' and build_world.result_exists(folder):
-                resume = resume_source(folder, model, placement='off', strict=True)
+                was_lighting = timing.get('phase') in {'lighting', 'finalizing', 'evaluation_export'}
+                resume = resume_source(folder, model, placement='off', strict=was_lighting, timing=timing)
         done = threading.Event()
         mapping = BUILD_PHASES
 
@@ -816,9 +823,20 @@ def run_studio_build(folder, session, progress):
         loop_timer = None
         loop_seconds = None
         if resume is None:
-            resume = resume_source(folder, model, placement='off', strict=continuing)
+            resume = resume_source(folder, model, placement='off', strict=continuing, timing=timing)
+        capture, capture_result = None, None
         if resume:
             progress.note('同じ世界の保存済み照明判定・撮影画像を引き継いで再開します。')
+            capture, capture_result = compatible_captures(folder, model, placement='off')[resume]
+        elif (folder / 'result.json').is_file():
+            capture_result = read(folder / 'result.json')
+            if capture_result.get('render_settings'):
+                capture = lighting_search.capture_context(folder, placement='off')
+        capture_options = {}
+        if capture is not None:
+            if capture_result.get('render_settings'):
+                preserve_capture(folder, capture, capture_result, 'off')
+            capture_options['saved_capture'] = capture
         def lighting_progress(stage):
             nonlocal loop_timer, loop_seconds
             if stage == 'searching':
@@ -830,7 +848,7 @@ def run_studio_build(folder, session, progress):
             progress.phase('lighting' if stage == 'searching' else 'finalizing')
         output = lighting_search.run_search(folder, resume=resume, minutes=lighting(),
             model=model, placement='off', progress=lighting_progress,
-            studio_timing=timing, live_limit=lighting_limit)
+            studio_timing=timing, live_limit=lighting_limit, **capture_options)
         if output != resume:
             save(output / 'studio_timing.json', {'started_at': lighting_started, 'completed_at': now(),
                 'loop_seconds': loop_seconds, 'total_seconds': max(0, time.monotonic() - lighting_timer)})
@@ -844,20 +862,22 @@ def run_studio_build(folder, session, progress):
     if not budget_file.is_file():budget_file = folder / 'sky_budget.json'
     budget = read(budget_file) if budget_file.is_file() else {}
     result_file = folder / 'result.json'
-    cleanup = read(result_file).get('cleanup_summary', {}) if result_file.is_file() else {}
+    live_result = read(result_file) if result_file.is_file() else {}
+    result = capture_result if capture_result is not None else live_result
+    cleanup = result.get('cleanup_summary', {})
     from streetlab.sky_completion import result_needs_sky_audit
     progress.phase('evaluation_export')
     from streetlab.world_evaluation import export_set
+    export_options = {'capture_result': result} if result != live_result else {}
     evaluation_folder = export_set(folder, blend, {**session, 'conditions': progress.value.get('conditions', {}),
         'production': {k: progress.value.get(k) for k in ('started_at', 'durations')}},
-                                   notify=progress.note)
+                                   notify=progress.note, **export_options)
     progress.update(status='ready', blend=str(blend), search_dir=str(output),
                     evaluation_dir=str(evaluation_folder),
                     recommended=summary['recommended'], completed_at=now(),
                     lighting_progress_counts=lighting_counts,
                     manual_preparation_skip=budget.get('status') == 'skipped',
-                    sky_audit_missing=result_needs_sky_audit(
-                        read(result_file) if result_file.is_file() else {}),
+                    sky_audit_missing=result_needs_sky_audit(result),
                     preparation_time_limited=budget.get('status')=='time_limit',
                     sky_time_limited='time_limit' in (cleanup.get('termination_reason'),
                         cleanup.get('residual_termination_reason')),
@@ -898,6 +918,16 @@ def worker(directory, action):
         details['error'] = ('停止した処理：' + stage_label + '\n' + details['error'] +
                             '\nエラー番号：' + details['error_code'])
         progress.update(status='error', error_type=type(exc).__name__, **details)
+        run = progress.value.get('search_dir')
+        if run and stage in {'lighting', 'finalizing', 'evaluation_export'}:
+            from streetlab.lighting_status import owned_runs
+
+            path = Path(run).resolve()
+            if any(folder == path for folder, _, _ in owned_runs(build_file.parent)):
+                try:
+                    save(path / 'studio_error.json', {'error_code': details['error_code'], 'stage': stage, 'stopped_at': now()})
+                except OSError:
+                    pass
         print('Studio stopped:', details['error_code'], details.get('error_http_status') or '', flush=True)
         return 1
 

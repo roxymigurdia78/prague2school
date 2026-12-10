@@ -56,6 +56,8 @@ def owned_runs(build):
 # Prior versions use the same proposals and judging for unchanged inputs.
 # Accept both line endings and keep checking the input fingerprint separately.
 COMPATIBLE_IMPLEMENTATIONS = {
+    '3938db75abafcd83936147e49ab308da544ebf9953f8a7d818c0573f5e97bc66',
+    '5eddb81c4948ae64b5698ffd95fb20920134fe00ea63bad2ff594551e36918bd',
     '0c982c94d105bb40cc220cd9a7c85f9b5eed52d54ac422d01330fee44414b6dd',
     '858979635f75f25c4ef7f8e984b5fb909ee8e44ef0a091acdcabe8cdbbde1343',
     '777586cdbdb9e0bd495c8c039a9635f0281a484ca2dd4d025146fc5e7dbcce27',
@@ -72,29 +74,70 @@ def resume_identity(identity, implementation):
     return identity
 
 
-def resume_source(build, model=None, *, placement='auto', strict=False):
-    """Same build/model/input only. run_search still verifies full judge identity."""
+def resume_priority(folder, timing):
+    progress = counts(folder)
+    elapsed, finished = lighting_time(folder, timing)
+    return progress['completed_rounds'], progress['image_judgments'], finished, elapsed
+
+
+def compatible_captures(build, model=None, *, placement='auto'):
+    """Find the exact saved scene and baseline photos for each owned lighting run."""
     from hashlib import sha256
     from streetlab import lighting_search
-    runs=owned_runs(build)
-    if not runs:return None
-    signature=lighting_search.capture_context(Path(build), placement=placement)[5]
-    implementation=sha256(Path(lighting_search.__file__).read_bytes()).hexdigest()
-    for folder,metadata,_ in runs:
+    from streetlab.lighting_checkpoint import captures, checkpoint_path, load_checkpoint
+
+    build = Path(build).resolve()
+    runs = owned_runs(build)
+    if not runs:
+        return {}
+    available = {}
+    for context, result in captures(build, placement):
+        available.setdefault(context[5], (context, result))
+    checked = set()
+    implementation = sha256(Path(lighting_search.__file__).read_bytes()).hexdigest()
+    compatible = {}
+    for folder, metadata, _ in runs:
         if model is not None and metadata.get('model') != model:
             continue
-        state=read(folder/'state.json')
-        identity=resume_identity(state.get('identity',{}), implementation)
-        guidance=identity.get('feature_guidance') or {}
-        if (identity.get('input') == signature and isinstance(guidance, dict)
-                and guidance.get('search_implementation', implementation) == implementation):
-            return folder
-    if strict:
-        from streetlab.pipeline_errors import PipelineError
-        raise PipelineError('lighting_resume_mismatch', 'local',
-            '保存済みの照明ループと現在の撮影条件・評価モデルが一致しません。'
-            '以前の記録を残したまま停止しました。')
-    return None
+        identity = read(folder/'state.json').get('identity')
+        if not isinstance(identity, dict):
+            continue
+        identity = resume_identity(identity, implementation)
+        guidance = identity.get('feature_guidance') or {}
+        if not isinstance(guidance, dict) or guidance.get('search_implementation', implementation) != implementation:
+            continue
+        signature = identity.get('input')
+        if not isinstance(signature, str):
+            continue
+        checkpoint = checkpoint_path(build, signature)
+        if signature not in checked and checkpoint is not None and checkpoint.is_dir():
+            available[signature] = load_checkpoint(build, signature, placement)
+            checked.add(signature)
+        if available.get(signature) is not None:
+            compatible[folder] = available[signature]
+    return compatible
+
+
+def resume_source(build, model=None, *, placement='auto', strict=False, timing=None, requested=None):
+    """Honor an explicit history choice, or choose the furthest compatible run."""
+    runs = [(folder, modified) for folder, metadata, modified in owned_runs(build)
+            if model is None or metadata.get('model') == model]
+    if not runs and requested is None:
+        return None
+    available = compatible_captures(build, model, placement=placement)
+    if requested is not None:
+        selected = Path(requested).resolve()
+        if selected in available:
+            return selected
+    else:
+        ranked = sorted(((resume_priority(folder, timing or {}), modified, folder)
+                         for folder, modified in runs), reverse=True)
+        if ranked and (not strict or ranked[0][2] in available or not any(ranked[0][0])):
+            return next((folder for _, _, folder in ranked if folder in available), None)
+    from streetlab.pipeline_errors import PipelineError
+    raise PipelineError('lighting_resume_mismatch', 'local',
+        '選んだ照明ループの撮影データを確認できません。世界の一覧の「照明の履歴」で記録を確認してください。'
+        '保存済みの判定や実行時間は残っています。')
 
 
 def lighting_time(source, timing):

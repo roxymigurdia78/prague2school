@@ -173,6 +173,9 @@ class WorldQueue(backend.Studio):
                 if (action!='generate' or data['recovery_mode'] not in {'resume','restart'} or recovery is None
                         or state['status'] not in {'prepared','error','interrupted','cancelled','ready'}):
                     raise ValueError('再開できる保存済み世界がありません。世界の再生成は行いません。')
+            lighting_run = data.get('lighting_run')
+            if lighting_run and (not isinstance(lighting_run, str) or data.get('recovery_mode') != 'resume'):
+                raise ValueError('照明の履歴にある保存済みの記録を選んでください。')
             if state['status'] in backend.BUSY | {'queued'} or (state['status']=='ready' and not recovery) or identifier in self.chat_busy:
                 raise ValueError('この世界はすでに処理中、待機中、または完成しています。')
             if action in {'prepare', 'auto'} and not any(m['role'] == 'user' for m in state['messages']):
@@ -213,8 +216,19 @@ class WorldQueue(backend.Studio):
                 self.keys[identifier] = review_key
             dispatch_data={'confirm_paid': data.get('confirm_paid') is True}
             if recovery:dispatch_data['recovery_mode']=data['recovery_mode']
+            if lighting_run:dispatch_data['lighting_run']=lighting_run
             self.waiting.append((identifier, action, dispatch_data))
             return self.state(identifier)
+
+    def lighting_history(self, identifier):
+        from streetlab.studio_recovery import build_directory, lighting_history
+
+        state = self.state(identifier)
+        directory = self.directory(identifier)
+        build = build_directory(directory, state)
+        if not build:
+            return []
+        return lighting_history(build, directory, state['settings'], state)
 
     def dispatch(self):
         with self.lock:

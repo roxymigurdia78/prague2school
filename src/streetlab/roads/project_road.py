@@ -27,6 +27,27 @@ def seed_floor(scene, graph, start, eye):
     return point
 
 
+def nearby_offsets(radius, spacing):
+    span = math.ceil(radius / spacing)
+    return sorted(((i * spacing, j * spacing) for i in range(-span, span + 1)
+                   for j in range(-span, span + 1) if math.hypot(i * spacing, j * spacing) <= radius + 1e-8),
+                  key=lambda point: (math.hypot(*point), point))
+
+
+def floor_below_steep_surfaces(scene, graph, x, y, top, bottom, epsilon):
+    """Follow one downward ray past steep faces to its first walkable slope."""
+    for _ in range(12):
+        if top <= bottom:
+            break
+        hit, point, normal, *_ = scene.ray_cast(graph, (x, y, top), (0, 0, -1), distance=top-bottom)
+        if not hit:
+            break
+        if normal.z >= .65:
+            return point
+        top = min(top, point.z) - epsilon
+    return None
+
+
 def automatic_seed(scene,graph,request):
     """Find a local supported floor patch; never relax the slope threshold."""
     start=list(request['start']);eye=request['eye'];step=request['step']
@@ -48,37 +69,79 @@ def automatic_seed(scene,graph,request):
     hit,baseline,*_=scene.ray_cast(graph,(hint[0],hint[1],top),(0,0,-1),distance=distance)
     baseline_z=baseline.z if hit else None
     radius=min(eye,max(eye*.5,step*2));spacing=step/2
-    span=int(math.ceil(radius/spacing))
-    offsets=sorted(((i*spacing,j*spacing) for i in range(-span,span+1)
-                   for j in range(-span,span+1) if math.hypot(i*spacing,j*spacing)<=radius+1e-8),
-                   key=lambda p:(math.hypot(*p),p))
     report={'method':'local-supported-floor-v2','requested_start':start,'reference_camera':hint,
             'radius':radius,'baseline_floor_z':baseline_z,'tested':0,'slope_threshold':.65}
     if reference is not None:report['reference_source']='atlas_camera'
-    for dx,dy in offsets:
-        report['tested']+=1
-        point=hit_floor(scene,graph,hint[0]+dx,hint[1]+dy,top,distance)
-        if point is None:continue
-        if baseline_z is not None and abs(point.z-baseline_z)>eye*.5:continue
-        if top-point.z<eye*.2:continue
-        effective_eye=hint[2]-point.z if reference is not None else eye
-        if effective_eye<eye*.5:continue
+
+    def check_candidate(point, shift, effective_eye):
         blocked,*_=scene.ray_cast(graph,point+Vector((0,0,.04)),(0,0,1),distance=effective_eye+.1)
-        if blocked:continue
+        if blocked:
+            return False
         supported=0
         for sx,sy in ((step/2,0),(-step/2,0),(0,step/2),(0,-step/2)):
             neighbor=hit_floor(scene,graph,point.x+sx,point.y+sy,point.z+step,step*2)
             if neighbor is not None and abs(neighbor.z-point.z)<=step*.7:supported+=1
-        if supported<3:continue
+        if supported<3:
+            return False
         # Check the small lateral move at eye level for a wall or obstacle.
         origin=Vector((hint[0],hint[1],point.z+effective_eye))
         delta=point+Vector((0,0,effective_eye))-origin
         if delta.length>1e-5:
             blocked,*_=scene.ray_cast(graph,origin,delta.normalized(),distance=delta.length)
-            if blocked:continue
-        report.update(selected_floor=list(point),horizontal_shift=math.hypot(dx,dy),supported_neighbors=supported,
+            if blocked:
+                return False
+        report.update(selected_floor=list(point),horizontal_shift=shift,supported_neighbors=supported,
                       eye_height=effective_eye)
-        return point,report
+        return True
+
+    low_camera_candidates = []
+    report['fallback_tested'] = 0
+    steep_hits = 0
+    for dx,dy in nearby_offsets(radius, spacing):
+        report['tested']+=1
+        hit, point, normal, *_ = scene.ray_cast(graph, (hint[0]+dx,hint[1]+dy,top), (0,0,-1), distance=distance)
+        if not hit:
+            continue
+        if normal.z < .65:
+            steep_hits += 1
+            continue
+        if baseline_z is not None and abs(point.z-baseline_z)>eye*.5:continue
+        effective_eye=hint[2]-point.z if reference is not None else eye
+        shift=math.hypot(dx,dy)
+        if effective_eye<eye*.5:
+            if effective_eye>0:
+                low_camera_candidates.append((point,shift,effective_eye))
+            continue
+        if top-point.z>=eye*.2 and check_candidate(point,shift,effective_eye):
+            return point,report
+
+    # The reconstructed floor can be close to the saved camera. Keep its XY
+    # as the search center and verify the configured eye height on that floor.
+    for point,shift,saved_eye_height in low_camera_candidates:
+        report['fallback_tested']+=1
+        if check_candidate(point,shift,eye):
+            # Road dimensions can only be calibrated from an accepted Atlas Z.
+            report.update(reference_source='atlas_camera_xy',atlas_eye_height=saved_eye_height)
+            return point,report
+
+    report['steep_hits'] = steep_hits
+    if reference is not None and baseline_z is not None and steep_hits == report['tested']:
+        # Every local ray hit a steep face first. Its height is not a reliable
+        # floor anchor. Look nearby and below it with the same slope checks.
+        recovery_radius = 3 * eye
+        bottom = max(top - distance, baseline_z - 3 * eye)
+        probe_spacing = max(spacing, recovery_radius / 24)
+        report.update(steep_recovery_radius=recovery_radius, steep_recovery_min_z=bottom,
+                      steep_recovery_tested=0, steep_recovery_floors=0)
+        for dx, dy in nearby_offsets(recovery_radius, probe_spacing):
+            report['steep_recovery_tested'] += 1
+            point = floor_below_steep_surfaces(scene, graph, hint[0]+dx, hint[1]+dy, top, bottom, eye * 1e-4)
+            if point is None:
+                continue
+            report['steep_recovery_floors'] += 1
+            if check_candidate(point, math.hypot(dx,dy), eye):
+                report.update(reference_source='atlas_camera_xy', recovery='below_or_around_steep_surface')
+                return point,report
     report['error_code']='road_start_floor_missing'
     return None,report
 

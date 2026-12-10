@@ -419,7 +419,9 @@ def run_remaining(folder,source,config,stage,started_at,prior_seconds,resume_fro
                           fresh_preparation=config.get('fresh_preparation',False))
     if cleaned['status'] == 'skipped' or skip_requested(root):
         return finish_skipped(['cleanup', 'inventory', 'roads'], cleaned)
-    if cleaned['status']=='time_limit' or cleaned.get('sky_review_incomplete'):limit_step('cleanup')
+    if (cleaned['status']=='time_limit' or
+            cleaned.get('sky_review_incomplete') and not cleaned.get('sky_unconfirmed_views')):
+        limit_step('cleanup')
     latest=read(root/'cleanup_latest.json',{})
     prepared=Path(cleaned.get('prepared') or latest.get('prepared') or base)
     if prepared==base:
@@ -491,6 +493,7 @@ def run_remaining(folder,source,config,stage,started_at,prior_seconds,resume_fro
              'sky_baseline_only':False,'sky_geometry_checkpoint':str(prepared),
              'sky_comparison_images_complete':latest.get('comparison_images_complete',False),
              'sky_review_incomplete':'cleanup' in limited or cleaned.get('sky_review_incomplete',False),
+             'sky_unconfirmed_views':cleaned.get('sky_unconfirmed_views',[]),
              'sky_environment':environment,'sky_policy':'review',
              'bounded':True,'road_vlm_unverified_views':unverified,
              'resumed_at_roads':resume_roads and resume_from=='road_recognition_and_camera_planning',
